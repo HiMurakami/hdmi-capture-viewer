@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'self' blob:;"
+  />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HDMI Capture Viewer</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      color: #e5e7eb;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    body.cursor-hidden {
+      cursor: none;
+    }
+
+    #video {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      object-fit: fill;
+      background-color: #000000;
+      pointer-events: none;
+    }
+
+    #status {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 24px;
+      text-align: center;
+      background-color: #0a0a0a;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    #status.hidden {
+      display: none;
+    }
+
+    #status-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: #f3f4f6;
+    }
+
+    #status-detail {
+      font-size: 12px;
+      color: #9ca3af;
+      line-height: 1.5;
+    }
+
+    #toast {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      padding: 6px 12px;
+      border-radius: 6px;
+      background: rgba(15, 15, 15, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f9fafb;
+      font-size: 12px;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      backdrop-filter: blur(6px);
+      opacity: 0;
+      transform: translateY(-4px);
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    #toast.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <video id="video" autoplay playsinline muted></video>
+
+  <div id="status">
+    <div id="status-title">映像入力を初期化しています...</div>
+    <div id="status-detail">右クリックで設定メニューを開けます</div>
+  </div>
+
+  <div id="toast"></div>
+
+  <script>
+    const RESOLUTIONS = {
+      '1080p': { width: 1920, height: 1080, label: '1080p (1920×1080)' },
+      '720p': { width: 1280, height: 720, label: '720p (1280×720)' },
+    };
+
+    const CAPTURE_DEVICE_PATTERN = /ugreen|usb\s*video|hdmi|capture|uvc|cam\s*link|ms21/i;
+    const RESIZE_EDGE_MARGIN = 8;
+    const CURSOR_HIDE_DELAY_MS = 2500;
+
+    const videoEl = document.getElementById('video');
+    const statusEl = document.getElementById('status');
+    const statusTitleEl = document.getElementById('status-title');
+    const statusDetailEl = document.getElementById('status-detail');
+    const toastEl = document.getElementById('toast');
+
+    const state = {
+      resolution: '1080p',
+      objectFit: 'fill',
+      selectedDeviceId: localStorage.getItem('selectedDeviceId') || '',
+      devices: [],
+    };
+
+    let currentStream = null;
+    let toastTimer = null;
+    let cursorTimer = null;
+    let activeDragPointerId = null;
+    let streamSwitchQueue = Promise.resolve();
+
+    function showStatus(title, detail = '右クリックで設定メニューを開けます') {
+      statusTitleEl.textContent = title;
+      statusDetailEl.textContent = detail;
+      statusEl.classList.remove('hidden');
+    }
+
+    function hideStatus() {
+      statusEl.classList.add('hidden');
+    }
+
+    function showToast(message) {
+      toastEl.textContent = message;
+      toastEl.classList.add('visible');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toastEl.classList.remove('visible');
+      }, 1600);
+    }
+
+    function applyObjectFit(mode, notify = false) {
+      state.objectFit = mode === 'contain' ? 'contain' : 'fill';
+      videoEl.style.objectFit = state.objectFit;
+      if (notify) {
+        showToast(
+          state.objectFit === 'fill'
+            ? '表示方法: 引き伸ばし (fill)'
+            : '表示方法: アスペクト比維持 (contain)'
+        );
+      }
+    }
+
+    function stopCurrentStream() {
+      if (currentStream) {
+        currentStream.getTracks().forEach((track) => track.stop());
+        currentStream = null;
+      }
+      videoEl.srcObject = null;
+    }
+
+    async function refreshVideoDevices() {
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      state.devices = allDevices
+        .filter((d) => d.kind === 'videoinput')
+        .map((d, index) => ({
+          deviceId: d.deviceId,
+          label: d.label || `ビデオキャプチャデバイス ${index + 1}`,
+        }));
+      return state.devices;
+    }
+
+    function choosePreferredDevice(devices) {
+      if (devices.length === 0) return '';
+
+      if (state.selectedDeviceId) {
+        const saved = devices.find((d) => d.deviceId === state.selectedDeviceId);
+        if (saved) return saved.deviceId;
+      }
+
+      const captureCard = devices.find((d) => CAPTURE_DEVICE_PATTERN.test(d.label));
+      if (captureCard) return captureCard.deviceId;
+
+      return devices[0].deviceId;
+    }
+
+    async function openVideoStream(deviceId, resolutionKey) {
+      const target = RESOLUTIONS[resolutionKey] || RESOLUTIONS['1080p'];
+      const baseDeviceConstraint = deviceId ? { exact: deviceId } : undefined;
+
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            deviceId: baseDeviceConstraint,
+            width: { exact: target.width },
+            height: { exact: target.height },
+            frameRate: { ideal: 60 },
+          },
+        });
+      } catch (err) {
+        if (err && (err.name === 'OverconstrainedError' || err.name === 'ConstraintNotSatisfiedError')) {
+          return await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+              deviceId: baseDeviceConstraint,
+              width: { ideal: target.width },
+              height: { ideal: target.height },
+              frameRate: { ideal: 60 },
+            },
+          });
+        }
+        throw err;
+      }
+    }
+
+    function startCapture({ notify = false } = {}) {
+      streamSwitchQueue = streamSwitchQueue
+        .catch(() => {})
+        .then(() => startCaptureInternal({ notify }));
+      return streamSwitchQueue;
+    }
+
+    async function startCaptureInternal({ notify = false } = {}) {
+      stopCurrentStream();
+
+      try {
+        let devices = await refreshVideoDevices();
+        const hasDeviceLabels = devices.some((d) => d.label && !d.label.startsWith('ビデオキャプチャデバイス '));
+
+        if (devices.length === 0) {
+          showStatus(
+            'ビデオキャプチャデバイスが見つかりません',
+            'USB HDMIキャプチャーボードを接続するか、右クリックメニューから再読み込みしてください'
+          );
+          return;
+        }
+
+        let targetDeviceId = hasDeviceLabels ? choosePreferredDevice(devices) : '';
+        let stream = await openVideoStream(targetDeviceId, state.resolution);
+
+        // 初回権限取得後にデバイスラベルが取得できるようになった場合、キャプチャーボードを優先選択し直す
+        if (!hasDeviceLabels) {
+          devices = await refreshVideoDevices();
+          const preferredId = choosePreferredDevice(devices);
+          const openedTrack = stream.getVideoTracks()[0];
+          const openedId = openedTrack?.getSettings?.().deviceId || '';
+
+          if (preferredId && preferredId !== openedId) {
+            stream.getTracks().forEach((t) => t.stop());
+            targetDeviceId = preferredId;
+            stream = await openVideoStream(targetDeviceId, state.resolution);
+          } else {
+            targetDeviceId = openedId || preferredId;
+          }
+        }
+
+        currentStream = stream;
+        const activeTrack = stream.getVideoTracks()[0];
+        const trackSettings = activeTrack?.getSettings?.() || {};
+
+        state.selectedDeviceId = trackSettings.deviceId || targetDeviceId;
+        if (state.selectedDeviceId) {
+          localStorage.setItem('selectedDeviceId', state.selectedDeviceId);
+        }
+
+        if (activeTrack) {
+          activeTrack.addEventListener('ended', () => {
+            if (currentStream === stream) {
+              stopCurrentStream();
+              showStatus(
+                '映像入力が切断されました',
+                'デバイスを再接続するか、右クリックメニューから入力デバイスを選択してください'
+              );
+            }
+          });
+        }
+
+        videoEl.srcObject = stream;
+        await videoEl.play();
+        hideStatus();
+
+        if (notify) {
+          const activeDevice = state.devices.find((d) => d.deviceId === state.selectedDeviceId);
+          const actualSize =
+            trackSettings.width && trackSettings.height
+              ? `${trackSettings.width}×${trackSettings.height}`
+              : RESOLUTIONS[state.resolution].label;
+          showToast(`${activeDevice ? activeDevice.label + ' • ' : ''}${actualSize}`);
+        }
+      } catch (err) {
+        console.error('Failed to start video capture:', err);
+        const detail =
+          err && err.name === 'NotAllowedError'
+            ? 'OSのシステム設定でカメラへのアクセスを許可してください'
+            : '右クリックメニューから別の入力デバイスまたは解像度を選択してください';
+        showStatus('映像の取得に失敗しました', detail);
+      }
+    }
+
+    // ウィンドウ内の左ドラッグ移動（端の8pxはOS標準のウィンドウリサイズ操作用に空ける）
+    function isNearResizeEdge(event) {
+      return (
+        event.clientX < RESIZE_EDGE_MARGIN ||
+        event.clientY < RESIZE_EDGE_MARGIN ||
+        event.clientX > window.innerWidth - RESIZE_EDGE_MARGIN ||
+        event.clientY > window.innerHeight - RESIZE_EDGE_MARGIN
+      );
+    }
+
+    function stopDragging() {
+      if (activeDragPointerId !== null) {
+        try {
+          document.body.releasePointerCapture(activeDragPointerId);
+        } catch (_) {}
+        activeDragPointerId = null;
+        window.electronAPI.endWindowDrag();
+      }
+    }
+
+    document.body.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || isNearResizeEdge(event)) return;
+      activeDragPointerId = event.pointerId;
+      document.body.setPointerCapture(event.pointerId);
+      window.electronAPI.startWindowDrag();
+    });
+
+    document.body.addEventListener('pointermove', (event) => {
+      resetCursorAutoHide();
+      if (activeDragPointerId === event.pointerId) {
+        window.electronAPI.moveWindowDrag();
+      }
+    });
+
+    document.body.addEventListener('pointerup', (event) => {
+      if (activeDragPointerId === event.pointerId) {
+        stopDragging();
+      }
+    });
+
+    document.body.addEventListener('pointercancel', stopDragging);
+    window.addEventListener('blur', stopDragging);
+
+    // 右クリックメニュー
+    window.addEventListener('contextmenu', async (event) => {
+      event.preventDefault();
+      stopDragging();
+      resetCursorAutoHide();
+
+      try {
+        await refreshVideoDevices();
+      } catch (_) {}
+
+      window.electronAPI.showContextMenu({
+        resolution: state.resolution,
+        objectFit: state.objectFit,
+        selectedDeviceId: state.selectedDeviceId,
+        devices: state.devices,
+      });
+    });
+
+    // マウス静止時にカーソルを自動で隠す
+    function resetCursorAutoHide() {
+      document.body.classList.remove('cursor-hidden');
+      clearTimeout(cursorTimer);
+      cursorTimer = setTimeout(() => {
+        if (activeDragPointerId === null && statusEl.classList.contains('hidden')) {
+          document.body.classList.add('cursor-hidden');
+        }
+      }, CURSOR_HIDE_DELAY_MS);
+    }
+
+    // メインプロセスからの設定変更イベント
+    window.electronAPI.onSetResolution((resolution) => {
+      const next = resolution === '720p' ? '720p' : '1080p';
+      state.resolution = next;
+      startCapture({ notify: true });
+    });
+
+    window.electronAPI.onSetDevice((deviceId) => {
+      state.selectedDeviceId = deviceId;
+      localStorage.setItem('selectedDeviceId', deviceId);
+      startCapture({ notify: true });
+    });
+
+    window.electronAPI.onSetObjectFit((objectFit) => {
+      applyObjectFit(objectFit, true);
+    });
+
+    window.electronAPI.onRefreshDevices(async () => {
+      await refreshVideoDevices();
+      if (!currentStream) {
+        startCapture({ notify: true });
+      } else {
+        showToast(`入力デバイス: ${state.devices.length}件検出`);
+      }
+    });
+
+    window.electronAPI.onAlwaysOnTopChanged((enabled) => {
+      showToast(enabled ? '常に最前面に表示: オン' : '常に最前面に表示: オフ');
+    });
+
+    navigator.mediaDevices.addEventListener('devicechange', async () => {
+      const devices = await refreshVideoDevices();
+      const stillConnected = devices.some((d) => d.deviceId === state.selectedDeviceId);
+      if (!currentStream || !stillConnected) {
+        if (!stillConnected) {
+          state.selectedDeviceId = '';
+        }
+        startCapture({ notify: true });
+      }
+    });
+
+    // 初期起動（デフォルト: 1080p / object-fit: fill）
+    applyObjectFit('fill', false);
+    startCapture({ notify: false });
+    resetCursorAutoHide();
+  </script>
+</body>
+</html>

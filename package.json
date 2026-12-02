@@ -1,0 +1,22 @@
+{
+  "name": "hdmi-capture-viewer",
+  "version": "1.0.0",
+  "description": "UGREEN等のUSB接続HDMIキャプチャーボード（UVCデバイス）向けの軽量フレームレスデスクトップビューア",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "keywords": [
+    "electron",
+    "hdmi",
+    "capture-card",
+    "uvc",
+    "ugreen",
+    "raspberry-pi",
+    "viewer"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^45.6.0"
+  }
+}

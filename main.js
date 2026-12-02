@@ -1,0 +1,230 @@
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  ipcMain,
+  screen,
+  session,
+  systemPreferences,
+} = require('electron');
+const path = require('path');
+
+let mainWindow = null;
+let dragState = null;
+
+async function setupMediaPermissions() {
+  if (process.platform === 'darwin') {
+    const status = systemPreferences.getMediaAccessStatus('camera');
+    if (status === 'not-determined') {
+      try {
+        await systemPreferences.askForMediaAccess('camera');
+      } catch (err) {
+        console.error('Failed to request camera access:', err);
+      }
+    }
+  }
+
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+    return permission === 'media';
+  });
+
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    callback(permission === 'media');
+  });
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 720,
+    minWidth: 320,
+    minHeight: 180,
+    frame: false,
+    resizable: true,
+    hasShadow: true,
+    backgroundColor: '#000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  mainWindow.setMenuBarVisibility(false);
+  mainWindow.loadFile(path.join(__dirname, 'index.html'));
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    dragState = null;
+  });
+}
+
+ipcMain.on('window-drag-start', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed() || win.isFullScreen() || win.isMaximized()) {
+    dragState = null;
+    return;
+  }
+
+  dragState = {
+    win,
+    startCursor: screen.getCursorScreenPoint(),
+    startBounds: win.getBounds(),
+  };
+});
+
+ipcMain.on('window-drag-move', () => {
+  if (!dragState || !dragState.win || dragState.win.isDestroyed()) {
+    dragState = null;
+    return;
+  }
+
+  const cursor = screen.getCursorScreenPoint();
+  const dx = cursor.x - dragState.startCursor.x;
+  const dy = cursor.y - dragState.startCursor.y;
+
+  dragState.win.setBounds({
+    x: dragState.startBounds.x + dx,
+    y: dragState.startBounds.y + dy,
+    width: dragState.startBounds.width,
+    height: dragState.startBounds.height,
+  });
+});
+
+ipcMain.on('window-drag-end', () => {
+  dragState = null;
+});
+
+ipcMain.on('show-context-menu', (event, state = {}) => {
+  dragState = null;
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed()) return;
+
+  const devices = Array.isArray(state.devices) ? state.devices : [];
+  const resolution = state.resolution === '720p' ? '720p' : '1080p';
+  const objectFit = state.objectFit === 'contain' ? 'contain' : 'fill';
+  const selectedDeviceId = state.selectedDeviceId || '';
+  const isAlwaysOnTop = win.isAlwaysOnTop();
+
+  const deviceMenuItems =
+    devices.length > 0
+      ? [
+          ...devices.map((device, index) => ({
+            label: device.label || `ビデオデバイス ${index + 1}`,
+            type: 'radio',
+            checked: device.deviceId === selectedDeviceId,
+            click: () => {
+              win.webContents.send('set-device', device.deviceId);
+            },
+          })),
+          { type: 'separator' },
+          {
+            label: 'デバイス一覧を再読み込み',
+            click: () => {
+              win.webContents.send('refresh-devices');
+            },
+          },
+        ]
+      : [
+          {
+            label: 'ビデオキャプチャデバイスが見つかりません',
+            enabled: false,
+          },
+          { type: 'separator' },
+          {
+            label: 'デバイス一覧を再読み込み',
+            click: () => {
+              win.webContents.send('refresh-devices');
+            },
+          },
+        ];
+
+  const menu = Menu.buildFromTemplate([
+    {
+      label: '解像度',
+      submenu: [
+        {
+          label: '1080p (1920×1080)',
+          type: 'radio',
+          checked: resolution === '1080p',
+          click: () => {
+            win.webContents.send('set-resolution', '1080p');
+          },
+        },
+        {
+          label: '720p (1280×720)',
+          type: 'radio',
+          checked: resolution === '720p',
+          click: () => {
+            win.webContents.send('set-resolution', '720p');
+          },
+        },
+      ],
+    },
+    {
+      label: '入力デバイス',
+      submenu: deviceMenuItems,
+    },
+    {
+      label: '映像の表示方法',
+      submenu: [
+        {
+          label: '引き伸ばし (fill)',
+          type: 'radio',
+          checked: objectFit === 'fill',
+          click: () => {
+            win.webContents.send('set-object-fit', 'fill');
+          },
+        },
+        {
+          label: 'アスペクト比維持 (contain)',
+          type: 'radio',
+          checked: objectFit === 'contain',
+          click: () => {
+            win.webContents.send('set-object-fit', 'contain');
+          },
+        },
+      ],
+    },
+    { type: 'separator' },
+    {
+      label: '常に最前面に表示',
+      type: 'checkbox',
+      checked: isAlwaysOnTop,
+      click: () => {
+        const next = !win.isAlwaysOnTop();
+        if (next) {
+          win.setAlwaysOnTop(true, 'floating');
+        } else {
+          win.setAlwaysOnTop(false);
+        }
+        win.webContents.send('always-on-top-changed', next);
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'アプリ終了',
+      click: () => {
+        app.quit();
+      },
+    },
+  ]);
+
+  menu.popup({ window: win });
+});
+
+app.whenReady().then(async () => {
+  await setupMediaPermissions();
+  createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  app.quit();
+});
