@@ -2,9 +2,11 @@
   "name": "hdmi-capture-viewer",
   "version": "1.0.0",
   "description": "UGREEN等のUSB接続HDMIキャプチャーボード（UVCデバイス）向けの軽量フレームレスデスクトップビューア",
+  "author": "HiMurakami",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "dist:win": "electron-builder --win --x64 --publish never"
   },
   "keywords": [
     "electron",
@@ -16,7 +18,48 @@
     "viewer"
   ],
   "license": "MIT",
+  "build": {
+    "appId": "com.himurakami.hdmi-capture-viewer",
+    "productName": "HDMI Capture Viewer",
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "build/**/*"
+    ],
+    "asarUnpack": [
+      "build/**/*"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "HDMI-Capture-Viewer-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "HDMI Capture Viewer",
+      "runAfterFinish": true,
+      "artifactName": "HDMI-Capture-Viewer-Setup-${version}.exe"
+    }
+  },
   "devDependencies": {
-    "electron": "^45.6.0"
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0"
   }
 }

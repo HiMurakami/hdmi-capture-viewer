@@ -9,8 +9,22 @@ const {
 } = require('electron');
 const path = require('path');
 
+const APP_ID = 'com.himurakami.hdmi-capture-viewer';
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId(APP_ID);
+}
+
 let mainWindow = null;
 let dragState = null;
+
+function getWindowIconPath() {
+  return path.join(
+    __dirname,
+    'build',
+    process.platform === 'win32' ? 'icon.ico' : 'icon.png'
+  );
+}
 
 async function setupMediaPermissions() {
   if (process.platform === 'darwin') {
@@ -35,6 +49,7 @@ async function setupMediaPermissions() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
+    title: 'HDMI Capture Viewer',
     width: 1280,
     height: 720,
     minWidth: 320,
@@ -42,7 +57,9 @@ function createWindow() {
     frame: false,
     resizable: true,
     hasShadow: true,
+    skipTaskbar: false,
     backgroundColor: '#000000',
+    icon: getWindowIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -195,11 +212,21 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
       click: () => {
         const next = !win.isAlwaysOnTop();
         if (next) {
-          win.setAlwaysOnTop(true, 'floating');
+          if (process.platform === 'darwin') {
+            win.setAlwaysOnTop(true, 'floating');
+          } else {
+            win.setAlwaysOnTop(true);
+          }
         } else {
           win.setAlwaysOnTop(false);
         }
         win.webContents.send('always-on-top-changed', next);
+      },
+    },
+    {
+      label: '最小化',
+      click: () => {
+        win.minimize();
       },
     },
     { type: 'separator' },
@@ -214,16 +241,31 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
   menu.popup({ window: win });
 });
 
-app.whenReady().then(async () => {
-  await setupMediaPermissions();
-  createWindow();
+const gotTheLock = app.requestSingleInstanceLock();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+if (!gotTheLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.focus();
     }
   });
-});
+
+  app.whenReady().then(async () => {
+    await setupMediaPermissions();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   app.quit();

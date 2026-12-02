@@ -1,0 +1,58 @@
+name: Build and Release Windows App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Windows installer (.exe) and zip
+        run: npm run dist:win
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HDMI-Capture-Viewer-Windows
+          path: |
+            dist/HDMI-Capture-Viewer-Setup-*.exe
+            dist/HDMI-Capture-Viewer-*-win-x64.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          body: |
+            ## Windows版ダウンロード・使い方
+
+            ### 1. かんたん導入（おすすめ・タスクバーへのピン留め対応）
+            1. 下の **Assets** から **`HDMI-Capture-Viewer-Setup-1.0.0.exe`** をダウンロードしてダブルクリックします。
+               - ※ 初回実行時に「WindowsによってPCが保護されました（SmartScreen）」と表示された場合は、**「詳細情報」→「実行」** をクリックしてください。
+            2. 自動的にインストールされてそのままアプリが起動し、デスクトップとスタートメニューにショートカットが作成されます。
+            3. **タスクバーへのピン留め**：起動中にタスクバー上のアイコンを右クリックし、**「タスクバーにピン留めする」** を選択すると、次回からワンクリックで起動できます。
+
+            ### 2. ZIP展開版（インストーラー不要で使いたい場合）
+            1. **`HDMI-Capture-Viewer-1.0.0-win-x64.zip`** をダウンロードし、任意の固定フォルダにすべて展開（解凍）します。
+            2. フォルダ内の **`HDMI Capture Viewer.exe`** をダブルクリックして起動します（タスクバーへのピン留めも可能です）。
+          files: |
+            dist/HDMI-Capture-Viewer-Setup-*.exe
+            dist/HDMI-Capture-Viewer-*-win-x64.zip
