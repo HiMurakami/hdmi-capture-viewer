@@ -30,7 +30,7 @@ UGREEN等のUSB接続HDMIキャプチャーボード（UVCデバイス）を使�
 
 ```bash
 # リポジトリのクローン
-git clone https://github.com/<your-username>/hdmi-capture-viewer.git
+git clone https://github.com/HiMurakami/hdmi-capture-viewer.git
 cd hdmi-capture-viewer
 
 # 依存パッケージのインストール
