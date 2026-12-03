@@ -72,16 +72,23 @@ function fitSizeToWorkArea(targetWidth, targetHeight, workArea) {
 
 function isWindowExpanded(win) {
   if (!win || win.isDestroyed()) return false;
-  return isCustomFullScreen || win.isMaximized() || win.isFullScreen();
+  return (
+    isCustomFullScreen ||
+    win.isMaximized() ||
+    win.isFullScreen() ||
+    (process.platform === 'darwin' && win.isSimpleFullScreen())
+  );
 }
 
 function syncAlwaysOnTop(win) {
   if (!win || win.isDestroyed()) return;
-  if (userAlwaysOnTop || isCustomFullScreen) {
+  if (userAlwaysOnTop || (process.platform === 'win32' && isCustomFullScreen)) {
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
-    } else {
+    } else if (process.platform === 'win32') {
       win.setAlwaysOnTop(true, 'screen-saver');
+    } else {
+      win.setAlwaysOnTop(true);
     }
   } else {
     win.setAlwaysOnTop(false);
@@ -100,30 +107,44 @@ function sendSnapPreview(win, active) {
   win.webContents.send('snap-preview-changed', Boolean(active));
 }
 
-// タスクバーの上まで100%覆うボーダーレス全画面へ移行する（OSのWS_MAXIMIZEを使わないため即座に縮小復帰可能）
+// 各OSのタスクバー / メニューバー / パネルの上まで覆う全画面表示へ移行する
 function enterCustomFullScreen(win, targetDisplay) {
   if (!win || win.isDestroyed() || isApplyingWindowBounds) return;
   isApplyingWindowBounds = true;
   const savedNormal = { ...normalSize };
 
   try {
-    if (win.isFullScreen()) {
-      win.setFullScreen(false);
-    }
-    if (win.isMaximized()) {
-      win.unmaximize();
-    }
-
     const display = targetDisplay || screen.getDisplayMatching(win.getBounds());
-    isCustomFullScreen = true;
-    syncAlwaysOnTop(win);
 
-    win.setBounds({
-      x: display.bounds.x,
-      y: display.bounds.y,
-      width: display.bounds.width,
-      height: display.bounds.height,
-    });
+    if (process.platform === 'darwin') {
+      if (win.isFullScreen()) win.setFullScreen(false);
+      if (win.isMaximized()) win.unmaximize();
+      win.setBounds({
+        x: display.workArea.x + 20,
+        y: display.workArea.y + 20,
+        width: Math.min(savedNormal.width || 1280, display.workArea.width - 40),
+        height: Math.min(savedNormal.height || 720, display.workArea.height - 40),
+      });
+      isCustomFullScreen = true;
+      win.setSimpleFullScreen(true);
+      syncAlwaysOnTop(win);
+    } else if (process.platform === 'linux') {
+      if (win.isMaximized()) win.unmaximize();
+      isCustomFullScreen = true;
+      win.setFullScreen(true);
+      syncAlwaysOnTop(win);
+    } else {
+      if (win.isFullScreen()) win.setFullScreen(false);
+      if (win.isMaximized()) win.unmaximize();
+      isCustomFullScreen = true;
+      syncAlwaysOnTop(win);
+      win.setBounds({
+        x: display.bounds.x,
+        y: display.bounds.y,
+        width: display.bounds.width,
+        height: display.bounds.height,
+      });
+    }
   } finally {
     normalSize = savedNormal;
     isApplyingWindowBounds = false;
@@ -142,6 +163,9 @@ function exitCustomFullScreen(win) {
     const display = screen.getDisplayMatching(win.getBounds());
     const workArea = display.workArea;
 
+    if (process.platform === 'darwin' && win.isSimpleFullScreen()) {
+      win.setSimpleFullScreen(false);
+    }
     if (win.isFullScreen()) {
       win.setFullScreen(false);
     }
@@ -269,7 +293,7 @@ function createWindow() {
     }, 60);
   });
 
-  // Win+↑ や F11 等でOS側から最大化・フルスクリーン化された場合もタスクバー前面全画面に統一する
+  // Win+↑ 等でOS側から最大化された場合もタスクバー前面全画面に統一する
   mainWindow.on('maximize', () => {
     if (!mainWindow || mainWindow.isDestroyed() || isApplyingWindowBounds) return;
     const display = screen.getDisplayMatching(mainWindow.getBounds());
@@ -281,27 +305,38 @@ function createWindow() {
   });
 
   mainWindow.on('enter-full-screen', () => {
-    if (!mainWindow || mainWindow.isDestroyed() || isApplyingWindowBounds) return;
-    const display = screen.getDisplayMatching(mainWindow.getBounds());
-    setImmediate(() => {
-      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()) {
-        enterCustomFullScreen(mainWindow, display);
-      }
-    });
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (process.platform === 'win32' && !isApplyingWindowBounds) {
+      const display = screen.getDisplayMatching(mainWindow.getBounds());
+      setImmediate(() => {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()) {
+          enterCustomFullScreen(mainWindow, display);
+        }
+      });
+    } else {
+      sendWindowState(mainWindow);
+    }
   });
 
-  // 全画面中にフォーカスが移った際の制御:
+  mainWindow.on('leave-full-screen', () => {
+    if (!isApplyingWindowBounds) {
+      isCustomFullScreen = false;
+    }
+    sendWindowState(mainWindow);
+  });
+
+  // Windows 全画面中にフォーカスが移った際の制御:
   // 同一モニター上で Alt+Tab / Winキー等を使った場合は他ウィンドウを前面に出せるようにし、
   // マルチモニターで別モニターを操作している間はタスクバー上の全画面を維持する
   mainWindow.on('focus', () => {
-    if (isCustomFullScreen) {
+    if (process.platform === 'win32' && isCustomFullScreen) {
       syncAlwaysOnTop(mainWindow);
     }
   });
 
   mainWindow.on('blur', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (isCustomFullScreen && !userAlwaysOnTop) {
+    if (process.platform === 'win32' && isCustomFullScreen && !userAlwaysOnTop) {
       const cursor = screen.getCursorScreenPoint();
       const cursorDisplay = screen.getDisplayNearestPoint(cursor);
       const windowDisplay = screen.getDisplayMatching(mainWindow.getBounds());
@@ -354,8 +389,18 @@ ipcMain.on('restore-and-drag-start', (event, payload = {}) => {
   const ratioX = typeof payload.ratioX === 'number' ? Math.max(0.1, Math.min(0.9, payload.ratioX)) : 0.5;
   const ratioY = typeof payload.ratioY === 'number' ? Math.max(0.05, Math.min(0.85, payload.ratioY)) : 0.15;
 
+  const newBounds = {
+    x: Math.round(cursor.x - restoreWidth * ratioX),
+    y: Math.round(cursor.y - restoreHeight * ratioY),
+    width: restoreWidth,
+    height: restoreHeight,
+  };
+
   isApplyingWindowBounds = true;
   try {
+    if (process.platform === 'darwin' && win.isSimpleFullScreen()) {
+      win.setSimpleFullScreen(false);
+    }
     if (win.isFullScreen()) {
       win.setFullScreen(false);
     }
@@ -365,14 +410,6 @@ ipcMain.on('restore-and-drag-start', (event, payload = {}) => {
 
     isCustomFullScreen = false;
     syncAlwaysOnTop(win);
-
-    const newBounds = {
-      x: Math.round(cursor.x - restoreWidth * ratioX),
-      y: Math.round(cursor.y - restoreHeight * ratioY),
-      width: restoreWidth,
-      height: restoreHeight,
-    };
-
     win.setBounds(newBounds);
 
     dragState = {

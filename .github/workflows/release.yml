@@ -1,4 +1,4 @@
-name: Build and Release Windows App
+name: Build and Release Desktop Apps
 
 on:
   push:
@@ -28,36 +28,105 @@ jobs:
       - name: Build Windows installer (.exe) and zip
         run: npm run dist:win
 
-      - name: Upload build artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: HDMI-Capture-Viewer-Windows
+          name: release-windows
           path: |
             dist/HDMI-Capture-Viewer-Setup-*.exe
-            dist/HDMI-Capture-Viewer-*-win-x64.zip
+            dist/HDMI-Capture-Viewer-*-win-*.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build macOS dmg and zip (arm64 & x64)
+        run: npm run dist:mac
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/HDMI-Capture-Viewer-*-mac-*.dmg
+            dist/HDMI-Capture-Viewer-*-mac-*.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Linux AppImage and deb
+        run: npm run dist:linux
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/HDMI-Capture-Viewer-*-linux-*.AppImage
+            dist/HDMI-Capture-Viewer-*-linux-*.deb
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs:
+      - build-windows
+      - build-macos
+      - build-linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: false
           body: |
-            ## Windows版ダウンロード・使い方 (${{ github.ref_name }})
+            ## 各OS向けダウンロード・使い方 (${{ github.ref_name }})
 
-            ### 1. かんたん導入（おすすめ・タスクバーへのピン留め対応）
-            1. 下の **Assets** から **`HDMI-Capture-Viewer-Setup-*.exe`** をダウンロードしてダブルクリックします。
-               - ※ 初回実行時に「WindowsによってPCが保護されました（SmartScreen）」と表示された場合は、**「詳細情報」→「実行」** をクリックしてください。
-            2. 自動的にインストールされてそのままアプリが起動し、デスクトップとスタートメニューにショートカットが作成されます。
-            3. **タスクバーへのピン留め**：起動中にタスクバー上のアイコンを右クリックし、**「タスクバーにピン留めする」** を選択すると、次回からワンクリックで起動できます。
+            ### Windows 版
+            - **インストーラー版（おすすめ）**: `HDMI-Capture-Viewer-Setup-*.exe` をダウンロードしてダブルクリックしてください（初回 SmartScreen 表示時は「詳細情報」→「実行」）。起動中にタスクバーアイコンを右クリック→「タスクバーにピン留めする」で固定できます。
+            - **ZIP展開版**: `HDMI-Capture-Viewer-*-win-x64.zip` を解凍し、`HDMI Capture Viewer.exe` を実行してください。
 
-            ### 2. ウィンドウ操作・対応解像度
-            - **Aero Snap対応**：ウィンドウをドラッグして画面上端にぶつけると全画面（最大化）になります。
-            - **全画面からのドラッグ移動**：全画面（最大化）状態でも、画面をドラッグして掴むと元のサイズに縮小してそのまま移動できます。
-            - **対応解像度**：`4K (3840×2160)` / `1080p (1920×1080)` / `WXGA (1280×800)` / `1200×800` / `720p (1280×720)`
+            ### macOS 版
+            - **Apple Silicon (M1/M2/M3/M4)**: `HDMI-Capture-Viewer-*-mac-arm64.dmg`（または `.zip`）
+            - **Intel Mac**: `HDMI-Capture-Viewer-*-mac-x64.dmg`（または `.zip`）
+            - `.dmg` を開いて `HDMI Capture Viewer.app` を `Applications` に入れ、起動します。
+            - ※ 未署名ビルドのため初回ブロックされた場合は、ターミナルで `xattr -cr "/Applications/HDMI Capture Viewer.app"` を実行するか、「システム設定 ＞ プライバシーとセキュリティ ＞ このまま開く」を許可してください。Dock アイコン右クリック ＞「オプション ＞ Dock に残す」でピン留め可能です。
 
-            ### 3. ZIP展開版（インストーラー不要で使いたい場合）
-            1. **`HDMI-Capture-Viewer-*-win-x64.zip`** をダウンロードし、任意の固定フォルダにすべて展開（解凍）します。
-            2. フォルダ内の **`HDMI Capture Viewer.exe`** をダブルクリックして起動します（タスクバーへのピン留めも可能です）。
+            ### Linux 版
+            - **AppImage（単一ファイル実行）**: `HDMI-Capture-Viewer-*-linux-x64.AppImage` に実行権限（`chmod +x`）を付与して起動します。
+            - **Debian / Ubuntu パッケージ**: `HDMI-Capture-Viewer-*-linux-x64.deb` を `sudo apt install ./HDMI-Capture-Viewer-*-linux-x64.deb` でインストールすると、アプリ一覧・ドックへピン留めできます。
+
+            ---
+
+            ### 主な機能
+            - **対応解像度**: `4K (3840×2160)` / `1080p (1920×1080)` / `WXGA (1280×800)` / `1200×800` / `720p (1280×720)`（30Hz上限デバイスも自動対応）
+            - **画面上端ドロップで全画面（タスクバー/メニューバー上へ表示）** ＆ **全画面からの左ドラッグ縮小移動**
           files: |
-            dist/HDMI-Capture-Viewer-Setup-*.exe
-            dist/HDMI-Capture-Viewer-*-win-x64.zip
+            release-assets/*
