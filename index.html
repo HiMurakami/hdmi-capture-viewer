@@ -27,10 +27,6 @@
       -webkit-user-select: none;
     }
 
-    body.cursor-hidden {
-      cursor: none;
-    }
-
     #video {
       width: 100vw;
       height: 100vh;
@@ -38,6 +34,25 @@
       object-fit: fill;
       background-color: #000000;
       pointer-events: none;
+    }
+
+    /*
+     * 通常ウィンドウ時:
+     *   端の8pxはOS標準のウィンドウ端・角リサイズ用に残し、内側に -webkit-app-region: drag を適用。
+     *   これにより Windows の Aero Snap（画面上端へドラッグで全画面最大化・左右スナップ）がネイティブ動作する。
+     * 最大化・全画面時 (.manual-drag-mode):
+     *   -webkit-app-region: no-drag に切り替え、ドラッグ開始を検知してウィンドウを縮小しながら追従移動させる。
+     */
+    #drag-region {
+      position: fixed;
+      inset: 8px;
+      -webkit-app-region: drag;
+      z-index: 8;
+    }
+
+    #drag-region.manual-drag-mode {
+      inset: 0;
+      -webkit-app-region: no-drag;
     }
 
     #status {
@@ -88,7 +103,7 @@
       transform: translateY(-4px);
       transition: opacity 0.18s ease, transform 0.18s ease;
       pointer-events: none;
-      z-index: 10;
+      z-index: 12;
     }
 
     #toast.visible {
@@ -99,6 +114,7 @@
 </head>
 <body>
   <video id="video" autoplay playsinline muted></video>
+  <div id="drag-region"></div>
 
   <div id="status">
     <div id="status-title">映像入力を初期化しています...</div>
@@ -110,14 +126,16 @@
   <script>
     const RESOLUTIONS = {
       '1080p': { width: 1920, height: 1080, label: '1080p (1920×1080)' },
+      '1280x800': { width: 1280, height: 800, label: 'WXGA (1280×800)' },
+      '1200x800': { width: 1200, height: 800, label: '1200×800' },
       '720p': { width: 1280, height: 720, label: '720p (1280×720)' },
     };
 
     const CAPTURE_DEVICE_PATTERN = /ugreen|usb\s*video|hdmi|capture|uvc|cam\s*link|ms21/i;
-    const RESIZE_EDGE_MARGIN = 8;
-    const CURSOR_HIDE_DELAY_MS = 2500;
+    const UNMAXIMIZE_DRAG_THRESHOLD_PX = 5;
 
     const videoEl = document.getElementById('video');
+    const dragRegionEl = document.getElementById('drag-region');
     const statusEl = document.getElementById('status');
     const statusTitleEl = document.getElementById('status-title');
     const statusDetailEl = document.getElementById('status-detail');
@@ -130,11 +148,22 @@
       devices: [],
     };
 
+    const windowState = {
+      isMaximized: false,
+      isFullScreen: false,
+    };
+
     let currentStream = null;
     let toastTimer = null;
-    let cursorTimer = null;
-    let activeDragPointerId = null;
+    let pendingRestoreGesture = null;
+    let isActiveRestoreDrag = false;
     let streamSwitchQueue = Promise.resolve();
+
+    function syncDragRegionMode() {
+      const shouldUseManualDrag =
+        windowState.isMaximized || windowState.isFullScreen || isActiveRestoreDrag;
+      dragRegionEl.classList.toggle('manual-drag-mode', shouldUseManualDrag);
+    }
 
     function showStatus(title, detail = '右クリックで設定メニューを開けます') {
       statusTitleEl.textContent = title;
@@ -255,7 +284,6 @@
         let targetDeviceId = hasDeviceLabels ? choosePreferredDevice(devices) : '';
         let stream = await openVideoStream(targetDeviceId, state.resolution);
 
-        // 初回権限取得後にデバイスラベルが取得できるようになった場合、キャプチャーボードを優先選択し直す
         if (!hasDeviceLabels) {
           devices = await refreshVideoDevices();
           const preferredId = choosePreferredDevice(devices);
@@ -298,11 +326,16 @@
 
         if (notify) {
           const activeDevice = state.devices.find((d) => d.deviceId === state.selectedDeviceId);
+          const selectedLabel = RESOLUTIONS[state.resolution]?.label || state.resolution;
           const actualSize =
             trackSettings.width && trackSettings.height
               ? `${trackSettings.width}×${trackSettings.height}`
-              : RESOLUTIONS[state.resolution].label;
-          showToast(`${activeDevice ? activeDevice.label + ' • ' : ''}${actualSize}`);
+              : selectedLabel;
+          showToast(
+            `${activeDevice ? activeDevice.label + ' • ' : ''}${selectedLabel}${
+              actualSize && !selectedLabel.includes(actualSize) ? ` (入力 ${actualSize})` : ''
+            }`
+          );
         }
       } catch (err) {
         console.error('Failed to start video capture:', err);
@@ -314,55 +347,77 @@
       }
     }
 
-    // ウィンドウ内の左ドラッグ移動（端の8pxはOS標準のウィンドウリサイズ操作用に空ける）
-    function isNearResizeEdge(event) {
-      return (
-        event.clientX < RESIZE_EDGE_MARGIN ||
-        event.clientY < RESIZE_EDGE_MARGIN ||
-        event.clientX > window.innerWidth - RESIZE_EDGE_MARGIN ||
-        event.clientY > window.innerHeight - RESIZE_EDGE_MARGIN
-      );
-    }
-
-    function stopDragging() {
-      if (activeDragPointerId !== null) {
+    // 最大化 / 全画面時にドラッグで掴んだらウィンドウを小さく戻してそのまま移動する処理
+    function cancelRestoreDrag() {
+      if (pendingRestoreGesture) {
         try {
-          document.body.releasePointerCapture(activeDragPointerId);
+          dragRegionEl.releasePointerCapture(pendingRestoreGesture.pointerId);
         } catch (_) {}
-        activeDragPointerId = null;
+      }
+      pendingRestoreGesture = null;
+
+      if (isActiveRestoreDrag) {
+        isActiveRestoreDrag = false;
         window.electronAPI.endWindowDrag();
       }
+      syncDragRegionMode();
     }
 
-    document.body.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || isNearResizeEdge(event)) return;
-      activeDragPointerId = event.pointerId;
-      document.body.setPointerCapture(event.pointerId);
-      window.electronAPI.startWindowDrag();
+    dragRegionEl.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      if (!windowState.isMaximized && !windowState.isFullScreen) return;
+
+      pendingRestoreGesture = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        ratioX: window.innerWidth > 0 ? event.clientX / window.innerWidth : 0.5,
+        ratioY: window.innerHeight > 0 ? event.clientY / window.innerHeight : 0.15,
+      };
+      dragRegionEl.setPointerCapture(event.pointerId);
     });
 
-    document.body.addEventListener('pointermove', (event) => {
-      resetCursorAutoHide();
-      if (activeDragPointerId === event.pointerId) {
+    dragRegionEl.addEventListener('pointermove', (event) => {
+      if (!pendingRestoreGesture || pendingRestoreGesture.pointerId !== event.pointerId) {
+        return;
+      }
+
+      if (!isActiveRestoreDrag) {
+        const dist = Math.hypot(
+          event.clientX - pendingRestoreGesture.startX,
+          event.clientY - pendingRestoreGesture.startY
+        );
+        if (dist < UNMAXIMIZE_DRAG_THRESHOLD_PX) return;
+
+        isActiveRestoreDrag = true;
+        syncDragRegionMode();
+        window.electronAPI.restoreAndStartDrag({
+          ratioX: pendingRestoreGesture.ratioX,
+          ratioY: pendingRestoreGesture.ratioY,
+        });
+      } else {
         window.electronAPI.moveWindowDrag();
       }
     });
 
-    document.body.addEventListener('pointerup', (event) => {
-      if (activeDragPointerId === event.pointerId) {
-        stopDragging();
+    dragRegionEl.addEventListener('pointerup', (event) => {
+      if (pendingRestoreGesture && pendingRestoreGesture.pointerId === event.pointerId) {
+        cancelRestoreDrag();
       }
     });
 
-    document.body.addEventListener('pointercancel', stopDragging);
-    window.addEventListener('blur', stopDragging);
+    dragRegionEl.addEventListener('pointercancel', cancelRestoreDrag);
+    window.addEventListener('blur', cancelRestoreDrag);
 
-    // 右クリックメニュー
-    window.addEventListener('contextmenu', async (event) => {
-      event.preventDefault();
-      stopDragging();
-      resetCursorAutoHide();
+    // 最大化・全画面時のダブルクリックでも元のサイズに戻せるようにする
+    dragRegionEl.addEventListener('dblclick', () => {
+      if (windowState.isMaximized || windowState.isFullScreen) {
+        window.electronAPI.toggleMaximize();
+      }
+    });
 
+    async function sendContextMenuState() {
+      cancelRestoreDrag();
       try {
         await refreshVideoDevices();
       } catch (_) {}
@@ -373,23 +428,25 @@
         selectedDeviceId: state.selectedDeviceId,
         devices: state.devices,
       });
-    });
-
-    // マウス静止時にカーソルを自動で隠す
-    function resetCursorAutoHide() {
-      document.body.classList.remove('cursor-hidden');
-      clearTimeout(cursorTimer);
-      cursorTimer = setTimeout(() => {
-        if (activeDragPointerId === null && statusEl.classList.contains('hidden')) {
-          document.body.classList.add('cursor-hidden');
-        }
-      }, CURSOR_HIDE_DELAY_MS);
     }
 
-    // メインプロセスからの設定変更イベント
+    window.electronAPI.onRequestContextMenu(() => {
+      sendContextMenuState();
+    });
+
+    window.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+    });
+
+    window.electronAPI.onWindowStateChanged((nextState) => {
+      windowState.isMaximized = Boolean(nextState?.isMaximized);
+      windowState.isFullScreen = Boolean(nextState?.isFullScreen);
+      syncDragRegionMode();
+    });
+
     window.electronAPI.onSetResolution((resolution) => {
-      const next = resolution === '720p' ? '720p' : '1080p';
-      state.resolution = next;
+      if (!RESOLUTIONS[resolution]) return;
+      state.resolution = resolution;
       startCapture({ notify: true });
     });
 
@@ -429,8 +486,8 @@
 
     // 初期起動（デフォルト: 1080p / object-fit: fill）
     applyObjectFit('fill', false);
+    syncDragRegionMode();
     startCapture({ notify: false });
-    resetCursorAutoHide();
   </script>
 </body>
 </html>
