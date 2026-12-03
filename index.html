@@ -36,25 +36,6 @@
       pointer-events: none;
     }
 
-    /*
-     * 通常ウィンドウ時:
-     *   端の8pxはOS標準のウィンドウ端・角リサイズ用に残し、内側に -webkit-app-region: drag を適用。
-     *   これにより Windows の Aero Snap（画面上端へドラッグで全画面最大化・左右スナップ）がネイティブ動作する。
-     * 最大化・全画面時 (.manual-drag-mode):
-     *   -webkit-app-region: no-drag に切り替え、ドラッグ開始を検知してウィンドウを縮小しながら追従移動させる。
-     */
-    #drag-region {
-      position: fixed;
-      inset: 8px;
-      -webkit-app-region: drag;
-      z-index: 8;
-    }
-
-    #drag-region.manual-drag-mode {
-      inset: 0;
-      -webkit-app-region: no-drag;
-    }
-
     #status {
       position: fixed;
       inset: 0;
@@ -86,6 +67,36 @@
       line-height: 1.5;
     }
 
+    #snap-preview {
+      position: fixed;
+      inset: 0;
+      border: 2px solid rgba(56, 189, 248, 0.85);
+      background: linear-gradient(180deg, rgba(56, 189, 248, 0.18) 0%, rgba(56, 189, 248, 0) 72px);
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      padding-top: 10px;
+      opacity: 0;
+      transition: opacity 0.14s ease;
+      pointer-events: none;
+      z-index: 11;
+    }
+
+    #snap-preview.visible {
+      opacity: 1;
+    }
+
+    #snap-preview-badge {
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.65);
+      color: #e0f2fe;
+      font-size: 12px;
+      font-weight: 600;
+      backdrop-filter: blur(6px);
+    }
+
     #toast {
       position: fixed;
       top: 12px;
@@ -114,17 +125,21 @@
 </head>
 <body>
   <video id="video" autoplay playsinline muted></video>
-  <div id="drag-region"></div>
 
   <div id="status">
     <div id="status-title">映像入力を初期化しています...</div>
     <div id="status-detail">右クリックで設定メニューを開けます</div>
   </div>
 
+  <div id="snap-preview">
+    <div id="snap-preview-badge">ドロップして全画面表示</div>
+  </div>
+
   <div id="toast"></div>
 
   <script>
     const RESOLUTIONS = {
+      '4k': { width: 3840, height: 2160, label: '4K (3840×2160)' },
       '1080p': { width: 1920, height: 1080, label: '1080p (1920×1080)' },
       '1280x800': { width: 1280, height: 800, label: 'WXGA (1280×800)' },
       '1200x800': { width: 1200, height: 800, label: '1200×800' },
@@ -132,13 +147,14 @@
     };
 
     const CAPTURE_DEVICE_PATTERN = /ugreen|usb\s*video|hdmi|capture|uvc|cam\s*link|ms21/i;
-    const UNMAXIMIZE_DRAG_THRESHOLD_PX = 5;
+    const RESIZE_EDGE_MARGIN = 8;
+    const RESTORE_DRAG_THRESHOLD_PX = 5;
 
     const videoEl = document.getElementById('video');
-    const dragRegionEl = document.getElementById('drag-region');
     const statusEl = document.getElementById('status');
     const statusTitleEl = document.getElementById('status-title');
     const statusDetailEl = document.getElementById('status-detail');
+    const snapPreviewEl = document.getElementById('snap-preview');
     const toastEl = document.getElementById('toast');
 
     const state = {
@@ -148,22 +164,11 @@
       devices: [],
     };
 
-    const windowState = {
-      isMaximized: false,
-      isFullScreen: false,
-    };
-
+    let isExpanded = false;
     let currentStream = null;
     let toastTimer = null;
-    let pendingRestoreGesture = null;
-    let isActiveRestoreDrag = false;
+    let dragGesture = null; // { pointerId, mode: 'normal' | 'pending-restore' | 'active-restore', startX, startY, ratioX, ratioY }
     let streamSwitchQueue = Promise.resolve();
-
-    function syncDragRegionMode() {
-      const shouldUseManualDrag =
-        windowState.isMaximized || windowState.isFullScreen || isActiveRestoreDrag;
-      dragRegionEl.classList.toggle('manual-drag-mode', shouldUseManualDrag);
-    }
 
     function showStatus(title, detail = '右クリックで設定メニューを開けます') {
       statusTitleEl.textContent = title;
@@ -251,7 +256,7 @@
               deviceId: baseDeviceConstraint,
               width: { ideal: target.width },
               height: { ideal: target.height },
-              frameRate: { ideal: 60 },
+              advanced: [{ frameRate: 60 }, { frameRate: 30 }],
             },
           });
         }
@@ -330,10 +335,12 @@
           const actualSize =
             trackSettings.width && trackSettings.height
               ? `${trackSettings.width}×${trackSettings.height}`
-              : selectedLabel;
+              : '';
+          const actualFps = trackSettings.frameRate ? `${Math.round(trackSettings.frameRate)}fps` : '';
+          const actualInfo = [actualSize, actualFps].filter(Boolean).join(' @ ');
           showToast(
             `${activeDevice ? activeDevice.label + ' • ' : ''}${selectedLabel}${
-              actualSize && !selectedLabel.includes(actualSize) ? ` (入力 ${actualSize})` : ''
+              actualInfo ? ` [${actualInfo}]` : ''
             }`
           );
         }
@@ -347,77 +354,103 @@
       }
     }
 
-    // 最大化 / 全画面時にドラッグで掴んだらウィンドウを小さく戻してそのまま移動する処理
-    function cancelRestoreDrag() {
-      if (pendingRestoreGesture) {
-        try {
-          dragRegionEl.releasePointerCapture(pendingRestoreGesture.pointerId);
-        } catch (_) {}
-      }
-      pendingRestoreGesture = null;
-
-      if (isActiveRestoreDrag) {
-        isActiveRestoreDrag = false;
-        window.electronAPI.endWindowDrag();
-      }
-      syncDragRegionMode();
+    function isNearResizeEdge(event) {
+      if (isExpanded) return false;
+      return (
+        event.clientX < RESIZE_EDGE_MARGIN ||
+        event.clientY < RESIZE_EDGE_MARGIN ||
+        event.clientX > window.innerWidth - RESIZE_EDGE_MARGIN ||
+        event.clientY > window.innerHeight - RESIZE_EDGE_MARGIN
+      );
     }
 
-    dragRegionEl.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0) return;
-      if (!windowState.isMaximized && !windowState.isFullScreen) return;
+    function finishDragGesture() {
+      if (!dragGesture) return;
+      const prev = dragGesture;
+      dragGesture = null;
 
-      pendingRestoreGesture = {
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startY: event.clientY,
-        ratioX: window.innerWidth > 0 ? event.clientX / window.innerWidth : 0.5,
-        ratioY: window.innerHeight > 0 ? event.clientY / window.innerHeight : 0.15,
-      };
-      dragRegionEl.setPointerCapture(event.pointerId);
+      try {
+        document.body.releasePointerCapture(prev.pointerId);
+      } catch (_) {}
+
+      snapPreviewEl.classList.remove('visible');
+
+      if (prev.mode === 'normal' || prev.mode === 'active-restore') {
+        window.electronAPI.endWindowDrag();
+      }
+    }
+
+    document.body.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || isNearResizeEdge(event)) return;
+
+      document.body.setPointerCapture(event.pointerId);
+
+      if (isExpanded) {
+        dragGesture = {
+          pointerId: event.pointerId,
+          mode: 'pending-restore',
+          startX: event.clientX,
+          startY: event.clientY,
+          ratioX: window.innerWidth > 0 ? event.clientX / window.innerWidth : 0.5,
+          ratioY: window.innerHeight > 0 ? event.clientY / window.innerHeight : 0.15,
+        };
+      } else {
+        dragGesture = {
+          pointerId: event.pointerId,
+          mode: 'normal',
+          startX: event.clientX,
+          startY: event.clientY,
+          ratioX: 0.5,
+          ratioY: 0.5,
+        };
+        window.electronAPI.startWindowDrag();
+      }
     });
 
-    dragRegionEl.addEventListener('pointermove', (event) => {
-      if (!pendingRestoreGesture || pendingRestoreGesture.pointerId !== event.pointerId) {
+    document.body.addEventListener('pointermove', (event) => {
+      if (!dragGesture || dragGesture.pointerId !== event.pointerId) return;
+
+      if (dragGesture.mode === 'normal' || dragGesture.mode === 'active-restore') {
+        window.electronAPI.moveWindowDrag();
         return;
       }
 
-      if (!isActiveRestoreDrag) {
+      if (dragGesture.mode === 'pending-restore') {
         const dist = Math.hypot(
-          event.clientX - pendingRestoreGesture.startX,
-          event.clientY - pendingRestoreGesture.startY
+          event.clientX - dragGesture.startX,
+          event.clientY - dragGesture.startY
         );
-        if (dist < UNMAXIMIZE_DRAG_THRESHOLD_PX) return;
+        if (dist < RESTORE_DRAG_THRESHOLD_PX) return;
 
-        isActiveRestoreDrag = true;
-        syncDragRegionMode();
+        dragGesture.mode = 'active-restore';
         window.electronAPI.restoreAndStartDrag({
-          ratioX: pendingRestoreGesture.ratioX,
-          ratioY: pendingRestoreGesture.ratioY,
+          ratioX: dragGesture.ratioX,
+          ratioY: dragGesture.ratioY,
         });
-      } else {
-        window.electronAPI.moveWindowDrag();
       }
     });
 
-    dragRegionEl.addEventListener('pointerup', (event) => {
-      if (pendingRestoreGesture && pendingRestoreGesture.pointerId === event.pointerId) {
-        cancelRestoreDrag();
+    document.body.addEventListener('pointerup', (event) => {
+      if (dragGesture && dragGesture.pointerId === event.pointerId) {
+        finishDragGesture();
       }
     });
 
-    dragRegionEl.addEventListener('pointercancel', cancelRestoreDrag);
-    window.addEventListener('blur', cancelRestoreDrag);
+    document.body.addEventListener('pointercancel', finishDragGesture);
+    window.addEventListener('blur', finishDragGesture);
 
-    // 最大化・全画面時のダブルクリックでも元のサイズに戻せるようにする
-    dragRegionEl.addEventListener('dblclick', () => {
-      if (windowState.isMaximized || windowState.isFullScreen) {
-        window.electronAPI.toggleMaximize();
-      }
+    // ダブルクリックでも全画面 / 通常ウィンドウを切替可能
+    document.body.addEventListener('dblclick', (event) => {
+      if (isNearResizeEdge(event)) return;
+      finishDragGesture();
+      window.electronAPI.toggleMaximize();
     });
 
-    async function sendContextMenuState() {
-      cancelRestoreDrag();
+    // 右クリックメニュー
+    window.addEventListener('contextmenu', async (event) => {
+      event.preventDefault();
+      finishDragGesture();
+
       try {
         await refreshVideoDevices();
       } catch (_) {}
@@ -428,20 +461,14 @@
         selectedDeviceId: state.selectedDeviceId,
         devices: state.devices,
       });
-    }
-
-    window.electronAPI.onRequestContextMenu(() => {
-      sendContextMenuState();
-    });
-
-    window.addEventListener('contextmenu', (event) => {
-      event.preventDefault();
     });
 
     window.electronAPI.onWindowStateChanged((nextState) => {
-      windowState.isMaximized = Boolean(nextState?.isMaximized);
-      windowState.isFullScreen = Boolean(nextState?.isFullScreen);
-      syncDragRegionMode();
+      isExpanded = Boolean(nextState?.isExpanded);
+    });
+
+    window.electronAPI.onSnapPreviewChanged((active) => {
+      snapPreviewEl.classList.toggle('visible', Boolean(active));
     });
 
     window.electronAPI.onSetResolution((resolution) => {
@@ -486,7 +513,6 @@
 
     // 初期起動（デフォルト: 1080p / object-fit: fill）
     applyObjectFit('fill', false);
-    syncDragRegionMode();
     startCapture({ notify: false });
   </script>
 </body>
