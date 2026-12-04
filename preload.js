@@ -26,7 +26,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onRefreshDevices: (callback) => {
     ipcRenderer.on('refresh-devices', () => callback());
   },
-  onAlwaysOnTopChanged: (callback) => {
-    ipcRenderer.on('always-on-top-changed', (_event, enabled) => callback(enabled));
+  onZOrderChanged: (callback) => {
+    ipcRenderer.on('z-order-changed', (_event, mode) => callback(mode));
+  },
+  onLockChanged: (callback) => {
+    ipcRenderer.on('lock-changed', (_event, locked) => callback(locked));
+  },
+  onToggleNoSignalCover: (callback) => {
+    ipcRenderer.on('toggle-no-signal-cover', () => callback());
+  },
+  onCaptureNoSignalReference: (callback) => {
+    ipcRenderer.on('capture-no-signal-reference', () => callback());
+  },
+  onResetNoSignalReference: (callback) => {
+    ipcRenderer.on('reset-no-signal-reference', () => callback());
   },
 });

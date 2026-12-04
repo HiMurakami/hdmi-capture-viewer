@@ -36,6 +36,68 @@
       pointer-events: none;
     }
 
+    /* キャプチャーボードの無信号画面（无信号 / No Signal）を覆うスタイリッシュな専用画面 */
+    #no-signal-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      background: radial-gradient(circle at 50% 48%, #111827 0%, #070b14 58%, #030509 100%);
+      opacity: 0;
+      visibility: hidden;
+      transition: opacity 0.22s ease, visibility 0.22s ease;
+      pointer-events: none;
+      z-index: 6;
+    }
+
+    #no-signal-overlay.visible {
+      opacity: 1;
+      visibility: visible;
+    }
+
+    .no-signal-brand {
+      font-family: "Bahnschrift", "Segoe UI Variable Display", "SF Pro Display", "Avenir Next",
+        "Helvetica Neue", Arial, sans-serif;
+      font-size: clamp(12px, 2.2vmin, 21px);
+      font-weight: 600;
+      letter-spacing: 0.24em;
+      padding-left: 0.24em;
+      background: linear-gradient(135deg, #cbd5e1 0%, #94a3b8 55%, #7dd3fc 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      color: #cbd5e1;
+      line-height: 1.3;
+    }
+
+    .no-signal-divider {
+      width: clamp(44px, 8.5vmin, 92px);
+      height: 1px;
+      margin: clamp(10px, 1.9vmin, 18px) 0 clamp(8px, 1.6vmin, 16px);
+      background: linear-gradient(
+        90deg,
+        rgba(56, 189, 248, 0) 0%,
+        rgba(56, 189, 248, 0.65) 50%,
+        rgba(56, 189, 248, 0) 100%
+      );
+    }
+
+    .no-signal-title {
+      font-family: "Bahnschrift", "Segoe UI Variable Display", "SF Pro Display", "Avenir Next",
+        "Helvetica Neue", Arial, sans-serif;
+      font-size: clamp(26px, 6.2vmin, 62px);
+      font-weight: 300;
+      letter-spacing: 0.18em;
+      padding-left: 0.18em;
+      color: #f8fafc;
+      text-shadow: 0 0 32px rgba(56, 189, 248, 0.24), 0 2px 12px rgba(0, 0, 0, 0.75);
+      line-height: 1.15;
+    }
+
     #status {
       position: fixed;
       inset: 0;
@@ -48,7 +110,7 @@
       text-align: center;
       background-color: #0a0a0a;
       pointer-events: none;
-      z-index: 5;
+      z-index: 7;
     }
 
     #status.hidden {
@@ -126,6 +188,12 @@
 <body>
   <video id="video" autoplay playsinline muted></video>
 
+  <div id="no-signal-overlay">
+    <div class="no-signal-brand">HDMI Capture Viewer</div>
+    <div class="no-signal-divider"></div>
+    <div class="no-signal-title">No Signal</div>
+  </div>
+
   <div id="status">
     <div id="status-title">映像入力を初期化しています...</div>
     <div id="status-detail">右クリックで設定メニューを開けます</div>
@@ -140,6 +208,8 @@
   <script>
     const RESOLUTIONS = {
       '4k': { width: 3840, height: 2160, label: '4K (3840×2160)' },
+      '1200p': { width: 1920, height: 1200, label: 'WUXGA (1920×1200)' },
+      '1600x1200': { width: 1600, height: 1200, label: 'UXGA (1600×1200)' },
       '1080p': { width: 1920, height: 1080, label: '1080p (1920×1080)' },
       '1280x800': { width: 1280, height: 800, label: 'WXGA (1280×800)' },
       '1200x800': { width: 1200, height: 800, label: '1200×800' },
@@ -150,34 +220,262 @@
     const RESIZE_EDGE_MARGIN = 8;
     const RESTORE_DRAG_THRESHOLD_PX = 5;
 
+    // 軽量無信号検知用定数（500ms間隔・160x90オフスクリーンキャンバス、CPU負荷 < 0.01%）
+    const SAMPLE_W = 160;
+    const SAMPLE_H = 90;
+    const FINGERPRINT_W = 32;
+    const FINGERPRINT_H = 18;
+    const NO_SIGNAL_CHECK_INTERVAL_MS = 500;
+
     const videoEl = document.getElementById('video');
+    const noSignalOverlayEl = document.getElementById('no-signal-overlay');
     const statusEl = document.getElementById('status');
     const statusTitleEl = document.getElementById('status-title');
     const statusDetailEl = document.getElementById('status-detail');
     const snapPreviewEl = document.getElementById('snap-preview');
     const toastEl = document.getElementById('toast');
 
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = SAMPLE_W;
+    sampleCanvas.height = SAMPLE_H;
+    const sampleCtx = sampleCanvas.getContext('2d', {
+      alpha: false,
+      willReadFrequently: true,
+    });
+
+    function loadSavedFingerprint() {
+      try {
+        const raw = localStorage.getItem('customNoSignalFingerprint');
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length === FINGERPRINT_W * FINGERPRINT_H * 3) {
+          return new Uint8Array(parsed);
+        }
+      } catch (_) {}
+      return null;
+    }
+
     const state = {
       resolution: '1080p',
       objectFit: 'fill',
       selectedDeviceId: localStorage.getItem('selectedDeviceId') || '',
+      noSignalCoverEnabled: localStorage.getItem('noSignalCoverEnabled') !== 'false',
+      customFingerprint: loadSavedFingerprint(),
       devices: [],
     };
 
     let isExpanded = false;
+    let isLocked = false;
+    let isNoSignalDetected = false;
+    let consecutiveNoSignalHits = 0;
+    let isInitialFrameCheck = true;
+    let prevFingerprint = null;
     let currentStream = null;
     let toastTimer = null;
-    let dragGesture = null; // { pointerId, mode: 'normal' | 'pending-restore' | 'active-restore', startX, startY, ratioX, ratioY }
+    let dragGesture = null;
     let streamSwitchQueue = Promise.resolve();
+
+    function syncNoSignalOverlay() {
+      const shouldShow =
+        state.noSignalCoverEnabled &&
+        isNoSignalDetected &&
+        Boolean(currentStream) &&
+        statusEl.classList.contains('hidden');
+      noSignalOverlayEl.classList.toggle('visible', shouldShow);
+    }
+
+    // 160x90 RGBA から 32x18 RGB フィンガープリント（1728バイト）を生成
+    function extractFingerprint(rgba) {
+      const fp = new Uint8Array(FINGERPRINT_W * FINGERPRINT_H * 3);
+      const blockW = SAMPLE_W / FINGERPRINT_W; // 5
+      const blockH = SAMPLE_H / FINGERPRINT_H; // 5
+      const blockPixels = blockW * blockH; // 25
+      let outIdx = 0;
+
+      for (let by = 0; by < FINGERPRINT_H; by++) {
+        const y0 = by * blockH;
+        for (let bx = 0; bx < FINGERPRINT_W; bx++) {
+          const x0 = bx * blockW;
+          let sumR = 0;
+          let sumG = 0;
+          let sumB = 0;
+          for (let dy = 0; dy < blockH; dy++) {
+            let rowIdx = ((y0 + dy) * SAMPLE_W + x0) * 4;
+            for (let dx = 0; dx < blockW; dx++) {
+              sumR += rgba[rowIdx];
+              sumG += rgba[rowIdx + 1];
+              sumB += rgba[rowIdx + 2];
+              rowIdx += 4;
+            }
+          }
+          fp[outIdx++] = Math.round(sumR / blockPixels);
+          fp[outIdx++] = Math.round(sumG / blockPixels);
+          fp[outIdx++] = Math.round(sumB / blockPixels);
+        }
+      }
+      return fp;
+    }
+
+    function computeFingerprintDiff(a, b) {
+      if (!a || !b || a.length !== b.length) return Infinity;
+      let diff = 0;
+      for (let i = 0; i < a.length; i++) {
+        diff += Math.abs(a[i] - b[i]);
+      }
+      return diff / a.length;
+    }
+
+    // UGREEN等の「黒背景 + 中央に黄色っぽい静止文字 (无信号 / No Signal)」を極小負荷で判定
+    function matchesBuiltInYellowNoSignal(rgba) {
+      // 四隅付近の平均から黒レベル基準値（フルレンジ 0 / リミテッドレンジ 16 等）を取得
+      const cornerCoords = [
+        [2, 2],
+        [SAMPLE_W - 3, 2],
+        [2, SAMPLE_H - 3],
+        [SAMPLE_W - 3, SAMPLE_H - 3],
+      ];
+      let bgR = 0;
+      let bgG = 0;
+      let bgB = 0;
+      for (const [cx, cy] of cornerCoords) {
+        const idx = (cy * SAMPLE_W + cx) * 4;
+        bgR += rgba[idx];
+        bgG += rgba[idx + 1];
+        bgB += rgba[idx + 2];
+      }
+      bgR /= cornerCoords.length;
+      bgG /= cornerCoords.length;
+      bgB /= cornerCoords.length;
+
+      // 背景自体が暗い黒系でなければ対象外
+      if (Math.max(bgR, bgG, bgB) > 36 || Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) > 16) {
+        return false;
+      }
+
+      const marginX = 12; // 左右 7.5%（大文字の低解像度OSDでも収まり、かつ左上のCLIプロンプトは確実に捉える幅）
+      const marginY = 8; // 上下 9%（OSタスクバー領域を含む）
+
+      let outerTotal = 0;
+      let outerLit = 0;
+      let innerTotal = 0;
+      let innerLit = 0;
+      let innerYellow = 0;
+      let innerOtherColor = 0;
+
+      for (let y = 0; y < SAMPLE_H; y++) {
+        const inOuterY = y < marginY || y >= SAMPLE_H - marginY;
+        let idx = y * SAMPLE_W * 4;
+
+        for (let x = 0; x < SAMPLE_W; x++) {
+          const r = rgba[idx];
+          const g = rgba[idx + 1];
+          const b = rgba[idx + 2];
+          idx += 4;
+
+          const dr = r - bgR;
+          const dg = g - bgG;
+          const db = b - bgB;
+          const maxDelta = Math.max(dr, dg, db);
+
+          if (inOuterY || x < marginX || x >= SAMPLE_W - marginX) {
+            outerTotal++;
+            if (maxDelta > 24) {
+              outerLit++;
+            }
+          } else {
+            innerTotal++;
+            if (maxDelta > 20) {
+              innerLit++;
+              // 黄色〜アンバー系文字（低解像度スケーリングのにじみ・暗い境界も含む）の比率判定
+              if (
+                dr >= 18 &&
+                dg >= 16 &&
+                dg >= dr * 0.5 &&
+                dr >= dg * 0.55 &&
+                db <= Math.min(dr, dg) * 0.68 &&
+                Math.min(dr, dg) - db >= 10
+              ) {
+                innerYellow++;
+              } else if (db - Math.max(dr, dg) >= 25 || Math.abs(dr - dg) >= 65) {
+                // 青・赤・マゼンタ等の鮮やかなUI色
+                innerOtherColor++;
+              }
+            }
+          }
+        }
+      }
+
+      // 外周が99%以上真っ黒であること（デスクトップのタスクバーや左上からのCLIコンソールを除外）
+      if (outerLit > outerTotal * 0.01) return false;
+
+      // 低解像度で大きく引き伸ばされた文字（最大45%面積）から小さい文字まで幅広く許容し、黄色主体であること
+      if (innerLit < 8 || innerLit > innerTotal * 0.45) return false;
+      if (innerYellow < 6 || innerYellow / innerLit < 0.35) return false;
+      if (innerOtherColor > innerYellow * 0.25) return false;
+
+      return true;
+    }
+
+    function checkVideoForNoSignal() {
+      if (
+        document.hidden ||
+        !state.noSignalCoverEnabled ||
+        !currentStream ||
+        videoEl.readyState < 2 ||
+        videoEl.videoWidth === 0
+      ) {
+        return;
+      }
+
+      try {
+        sampleCtx.drawImage(videoEl, 0, 0, SAMPLE_W, SAMPLE_H);
+        const rgba = sampleCtx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
+        const fp = extractFingerprint(rgba);
+
+        // 1. ユーザーが手動記憶した無信号パターンがあれば最優先で一致判定
+        const matchedCustom =
+          state.customFingerprint && computeFingerprintDiff(fp, state.customFingerprint) <= 7.5;
+
+        // 2. 内蔵の黄色静止文字「无信号 / No Signal」判定（静止確認付き）
+        const frameMotion = prevFingerprint ? computeFingerprintDiff(fp, prevFingerprint) : 0;
+        const isStaticFrame = isInitialFrameCheck || frameMotion <= 2.2;
+        const matchedBuiltIn = isStaticFrame && matchesBuiltInYellowNoSignal(rgba);
+
+        prevFingerprint = fp;
+
+        if (matchedCustom || matchedBuiltIn) {
+          consecutiveNoSignalHits++;
+          // ストリーム開始直後は即座に適用して中国語の一瞬のチラ見えも防ぎ、視聴中は2連続一致（約0.5〜1秒静止）で適用
+          const requiredHits = isInitialFrameCheck || matchedCustom ? 1 : 2;
+          if (consecutiveNoSignalHits >= requiredHits && !isNoSignalDetected) {
+            isNoSignalDetected = true;
+            syncNoSignalOverlay();
+          }
+        } else {
+          consecutiveNoSignalHits = 0;
+          if (isNoSignalDetected) {
+            // 信号が来たら遅延ゼロで即座に映像を表示
+            isNoSignalDetected = false;
+            syncNoSignalOverlay();
+          }
+        }
+
+        isInitialFrameCheck = false;
+      } catch (_) {}
+    }
+
+    setInterval(checkVideoForNoSignal, NO_SIGNAL_CHECK_INTERVAL_MS);
 
     function showStatus(title, detail = '右クリックで設定メニューを開けます') {
       statusTitleEl.textContent = title;
       statusDetailEl.textContent = detail;
       statusEl.classList.remove('hidden');
+      syncNoSignalOverlay();
     }
 
     function hideStatus() {
       statusEl.classList.add('hidden');
+      syncNoSignalOverlay();
     }
 
     function showToast(message) {
@@ -207,6 +505,10 @@
         currentStream = null;
       }
       videoEl.srcObject = null;
+      isNoSignalDetected = false;
+      consecutiveNoSignalHits = 0;
+      prevFingerprint = null;
+      syncNoSignalOverlay();
     }
 
     async function refreshVideoDevices() {
@@ -325,9 +627,11 @@
           });
         }
 
+        isInitialFrameCheck = true;
         videoEl.srcObject = stream;
         await videoEl.play();
         hideStatus();
+        checkVideoForNoSignal();
 
         if (notify) {
           const activeDevice = state.devices.find((d) => d.deviceId === state.selectedDeviceId);
@@ -381,7 +685,12 @@
     }
 
     document.body.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || isNearResizeEdge(event)) return;
+      if (event.button !== 0) return;
+      if (isLocked) {
+        event.preventDefault();
+        return;
+      }
+      if (isNearResizeEdge(event)) return;
 
       document.body.setPointerCapture(event.pointerId);
 
@@ -408,6 +717,7 @@
     });
 
     document.body.addEventListener('pointermove', (event) => {
+      if (isLocked) return;
       if (!dragGesture || dragGesture.pointerId !== event.pointerId) return;
 
       if (dragGesture.mode === 'normal' || dragGesture.mode === 'active-restore') {
@@ -439,9 +749,8 @@
     document.body.addEventListener('pointercancel', finishDragGesture);
     window.addEventListener('blur', finishDragGesture);
 
-    // ダブルクリックでも全画面 / 通常ウィンドウを切替可能
     document.body.addEventListener('dblclick', (event) => {
-      if (isNearResizeEdge(event)) return;
+      if (isLocked || isNearResizeEdge(event)) return;
       finishDragGesture();
       window.electronAPI.toggleMaximize();
     });
@@ -459,12 +768,17 @@
         resolution: state.resolution,
         objectFit: state.objectFit,
         selectedDeviceId: state.selectedDeviceId,
+        noSignalCoverEnabled: state.noSignalCoverEnabled,
+        hasCustomNoSignal: Boolean(state.customFingerprint),
         devices: state.devices,
       });
     });
 
     window.electronAPI.onWindowStateChanged((nextState) => {
       isExpanded = Boolean(nextState?.isExpanded);
+      if (typeof nextState?.isLocked === 'boolean') {
+        isLocked = nextState.isLocked;
+      }
     });
 
     window.electronAPI.onSnapPreviewChanged((active) => {
@@ -496,8 +810,62 @@
       }
     });
 
-    window.electronAPI.onAlwaysOnTopChanged((enabled) => {
-      showToast(enabled ? '常に最前面に表示: オン' : '常に最前面に表示: オフ');
+    window.electronAPI.onZOrderChanged((mode) => {
+      if (mode === 'top') {
+        showToast('常に最前面に表示: オン');
+      } else if (mode === 'bottom') {
+        showToast('最背面に配置: オン');
+      } else {
+        showToast('重なり順: 通常');
+      }
+    });
+
+    window.electronAPI.onLockChanged((locked) => {
+      isLocked = Boolean(locked);
+      if (isLocked) {
+        finishDragGesture();
+      }
+      showToast(isLocked ? '画面固定: オン（右クリックで解除）' : '画面固定: オフ');
+    });
+
+    window.electronAPI.onToggleNoSignalCover(() => {
+      state.noSignalCoverEnabled = !state.noSignalCoverEnabled;
+      localStorage.setItem('noSignalCoverEnabled', String(state.noSignalCoverEnabled));
+      if (state.noSignalCoverEnabled) {
+        isInitialFrameCheck = true;
+        checkVideoForNoSignal();
+      }
+      syncNoSignalOverlay();
+      showToast(
+        state.noSignalCoverEnabled ? '無信号画面の差し替え: オン' : '無信号画面の差し替え: オフ'
+      );
+    });
+
+    window.electronAPI.onCaptureNoSignalReference(() => {
+      if (!currentStream || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+        showToast('映像ストリーム取得中に実行してください');
+        return;
+      }
+      sampleCtx.drawImage(videoEl, 0, 0, SAMPLE_W, SAMPLE_H);
+      const rgba = sampleCtx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
+      const fp = extractFingerprint(rgba);
+      state.customFingerprint = fp;
+      state.noSignalCoverEnabled = true;
+      localStorage.setItem('noSignalCoverEnabled', 'true');
+      localStorage.setItem('customNoSignalFingerprint', JSON.stringify(Array.from(fp)));
+      isNoSignalDetected = true;
+      syncNoSignalOverlay();
+      showToast('現在の映像を無信号画面として記憶しました');
+    });
+
+    window.electronAPI.onResetNoSignalReference(() => {
+      state.customFingerprint = null;
+      localStorage.removeItem('customNoSignalFingerprint');
+      isNoSignalDetected = false;
+      consecutiveNoSignalHits = 0;
+      syncNoSignalOverlay();
+      checkVideoForNoSignal();
+      showToast('無信号パターンを自動判定に戻しました');
     });
 
     navigator.mediaDevices.addEventListener('devicechange', async () => {
