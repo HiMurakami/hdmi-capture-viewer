@@ -34,14 +34,6 @@
       object-fit: contain;
       background-color: #000000;
       pointer-events: none;
-      opacity: 1;
-      transition: opacity 0.16s ease;
-    }
-
-    /* No Signal 表示中は背後の生映像を即座に完全透明化し、中国語OSDの1フレーム漏れも遮断 */
-    #video.concealed {
-      opacity: 0 !important;
-      transition: none !important;
     }
 
     /* キャプチャーボードの無信号画面（无信号 / No Signal）を覆うスタイリッシュな専用待機画面 */
@@ -434,7 +426,7 @@
   </style>
 </head>
 <body>
-  <video id="video" class="concealed" autoplay playsinline muted></video>
+  <video id="video" autoplay playsinline muted></video>
 
   <div id="no-signal-overlay" class="visible">
     <div class="no-signal-content">
@@ -545,6 +537,8 @@
     let isSignalVerified = false;
     let consecutiveValidFrames = 0;
     let consecutiveBlankFrames = 0;
+    let consecutiveStaticOsdFrames = 0;
+    let prevFingerprint = null;
     let currentStream = null;
     let toastTimer = null;
     let dragGesture = null;
@@ -555,7 +549,6 @@
       const shouldCover =
         state.noSignalCoverEnabled && !hasFatalStatus && (!currentStream || !isSignalVerified);
       noSignalOverlayEl.classList.toggle('visible', shouldCover);
-      videoEl.classList.toggle('concealed', shouldCover || hasFatalStatus);
     }
 
     // 160x90 RGBA から 32x18 RGB フィンガープリント（1728バイト）を生成
@@ -600,48 +593,87 @@
     }
 
     // UGREEN等のキャプチャーボードが出力する内蔵画面を極小負荷で判定:
-    //  1) 起動時の「黒背景 + 中央ライムグリーン/グリーン『UGREEN』ロゴ」
-    //  2) 無信号時の「黒背景 + 中央クリームイエロー/白黄色『无信号 / No Signal』文字」
+    //  1) 無信号時の「黒/暗灰背景 + 黄色〜クリームイエロー系『无信号 / No Signal』低解像度文字」
+    //  2) 起動時の「黒/暗灰背景 + ライムグリーン/グリーン『UGREEN』ロゴ」
+    //  3) カラーバー無信号画面（縦方向の均一カラーバー）
     function matchesCaptureCardSplashOrNoSignal(rgba) {
-      // 四隅付近の平均から黒レベル基準値（フルレンジ 0 / リミテッドレンジ 16 等）を取得
-      const cornerCoords = [
-        [2, 2],
-        [SAMPLE_W - 3, 2],
-        [2, SAMPLE_H - 3],
-        [SAMPLE_W - 3, SAMPLE_H - 3],
+      // A. カラーバー無信号画面の判定（上下方向に同一色が貫通し、横方向に5色以上の異なる色帯が並ぶ場合のみ一致）
+      let verticalDiffSum = 0;
+      const colorBuckets = new Set();
+      for (let x = 6; x < SAMPLE_W - 6; x += 5) {
+        const idxTop = (16 * SAMPLE_W + x) * 4;
+        const idxMid = (45 * SAMPLE_W + x) * 4;
+        const idxBot = (74 * SAMPLE_W + x) * 4;
+        verticalDiffSum +=
+          Math.abs(rgba[idxTop] - rgba[idxBot]) +
+          Math.abs(rgba[idxTop + 1] - rgba[idxBot + 1]) +
+          Math.abs(rgba[idxTop + 2] - rgba[idxBot + 2]);
+        const rBit = rgba[idxMid] >= 120 ? 1 : 0;
+        const gBit = rgba[idxMid + 1] >= 120 ? 1 : 0;
+        const bBit = rgba[idxMid + 2] >= 120 ? 1 : 0;
+        colorBuckets.add((rBit << 2) | (gBit << 1) | bBit);
+      }
+      if (verticalDiffSum / 30 <= 10 && colorBuckets.size >= 5) {
+        return true;
+      }
+
+      // B. 四隅・端の8点から外れ値を除いた背景基準色（フルレンジ黒 0 / リミテッド 16 / 暗灰色等）を取得
+      const probeCoords = [
+        [5, 5],
+        [SAMPLE_W - 6, 5],
+        [5, SAMPLE_H - 6],
+        [SAMPLE_W - 6, SAMPLE_H - 6],
+        [80, 4],
+        [80, SAMPLE_H - 5],
+        [5, 45],
+        [SAMPLE_W - 6, 45],
       ];
+      const probes = probeCoords
+        .map(([cx, cy]) => {
+          const idx = (cy * SAMPLE_W + cx) * 4;
+          const r = rgba[idx];
+          const g = rgba[idx + 1];
+          const b = rgba[idx + 2];
+          return { r, g, b, luma: (r + g + b) / 3 };
+        })
+        .sort((a, b) => a.luma - b.luma)
+        .slice(0, 6);
+
       let bgR = 0;
       let bgG = 0;
       let bgB = 0;
-      for (const [cx, cy] of cornerCoords) {
-        const idx = (cy * SAMPLE_W + cx) * 4;
-        bgR += rgba[idx];
-        bgG += rgba[idx + 1];
-        bgB += rgba[idx + 2];
+      for (const p of probes) {
+        bgR += p.r;
+        bgG += p.g;
+        bgB += p.b;
       }
-      bgR /= cornerCoords.length;
-      bgG /= cornerCoords.length;
-      bgB /= cornerCoords.length;
+      bgR /= probes.length;
+      bgG /= probes.length;
+      bgB /= probes.length;
 
-      // 背景自体が均一な暗い黒系でなければ対象外
-      if (Math.max(bgR, bgG, bgB) > 38 || Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) > 18) {
+      // 背景自体が暗い無彩色（黒〜チャコールグレー）でなければ対象外
+      if (Math.max(bgR, bgG, bgB) > 68 || Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) > 22) {
         return false;
       }
 
-      const marginX = 16; // 左右 10%（左上のCLIプロンプトやデスクトップ端UIを確実に捉え、中央ロゴは収まる幅）
-      const marginY = 12; // 上下 13.3%（OSタスクバー・メニューバー領域を含む）
+      const marginX = 10; // 左右 6.25%（大きく引き伸ばされた低解像度OSDも内側に収まる幅）
+      const marginY = 6; // 上下 6.7%（デスクトップのタスクバー・パネル領域は確実に外周で捉える幅）
 
+      let topLeftCliLit = 0;
       let outerTotal = 0;
       let outerLit = 0;
       let innerTotal = 0;
       let innerLit = 0;
-      let osdOrLogoMatch = 0;
-      let vividNonOsd = 0;
 
-      let minX = SAMPLE_W;
-      let maxX = -1;
-      let minY = SAMPLE_H;
-      let maxY = -1;
+      // 低解像度拡大のにじみ境界（maxDelta 20〜37）を分母から除外し、明るい文字芯（maxDelta >= 38）で色判定する
+      let coreLit = 0;
+      let coreOsdMatch = 0;
+      let coreTintedMatch = 0;
+      let coreVividNonOsd = 0;
+
+      let weightedSumX = 0;
+      let weightedSumY = 0;
+      let weightTotal = 0;
 
       for (let y = 0; y < SAMPLE_H; y++) {
         const inOuterY = y < marginY || y >= SAMPLE_H - marginY;
@@ -658,64 +690,80 @@
           const db = b - bgB;
           const maxDelta = Math.max(dr, dg, db);
 
+          // Raspberry Pi CLIコンソールの左上プロンプト領域（x < 26, y < 12）の点灯監視
+          if (x < 26 && y < 12 && maxDelta > 28) {
+            topLeftCliLit++;
+          }
+
           if (inOuterY || x < marginX || x >= SAMPLE_W - marginX) {
             outerTotal++;
-            if (maxDelta > 24) {
+            if (maxDelta > 28) {
               outerLit++;
             }
           } else {
             innerTotal++;
             if (maxDelta > 20) {
               innerLit++;
-              if (x < minX) minX = x;
-              if (x > maxX) maxX = x;
-              if (y < minY) minY = y;
-              if (y > maxY) maxY = y;
+              weightedSumX += x * maxDelta;
+              weightedSumY += y * maxDelta;
+              weightTotal += maxDelta;
 
-              // A) 「无信号 / No Signal」系: 黄色〜クリームイエロー〜オフホワイト文字（高輝度時のB成分上昇も許容）
-              const isWarmOsdText =
-                dr >= 16 &&
-                dg >= 16 &&
-                dg >= dr * 0.55 &&
-                dr >= dg * 0.55 &&
-                db <= Math.max(dr, dg) + 12 &&
-                db - Math.min(dr, dg) <= 16;
+              if (maxDelta >= 38) {
+                coreLit++;
 
-              // B) 「UGREEN」起動ロゴ系: ライムグリーン〜ブランドグリーン文字（G優勢・低B）
-              const isUgreenSplashLogo =
-                dg >= 20 &&
-                dg >= db + 12 &&
-                db <= dg * 0.78 &&
-                dr <= dg * 1.15;
+                // 1) 「无信号 / No Signal」系: 黄色〜アンバー〜クリームイエロー〜淡黄白文字
+                const isWarmOsdText =
+                  dr >= 24 &&
+                  dg >= 20 &&
+                  dg >= dr * 0.42 &&
+                  dr >= dg * 0.45 &&
+                  db <= Math.max(dr, dg) + 14 &&
+                  db - Math.min(dr, dg) <= 18;
 
-              if (isWarmOsdText || isUgreenSplashLogo) {
-                osdOrLogoMatch++;
-              } else if (
-                (db >= dg + 22 && db >= 32) ||
-                (dr >= dg * 1.65 && dr - dg >= 28)
-              ) {
-                // 鮮やかな青・紫・赤・マゼンタ等の一般映像・UI色
-                vividNonOsd++;
+                // 2) 「UGREEN」起動ロゴ系: ライムグリーン〜ブランドグリーン文字
+                const isUgreenSplashLogo =
+                  dg >= 28 &&
+                  dg >= db + 12 &&
+                  db <= dg * 0.82 &&
+                  dr <= dg * 1.18;
+
+                if (isWarmOsdText || isUgreenSplashLogo) {
+                  coreOsdMatch++;
+                  // 純白映画字幕等との区別用: 黄色味（R,G > B）または緑味（G > B）を持つピクセル数
+                  if (Math.min(dr, dg) - db >= 8 || dg - db >= 12) {
+                    coreTintedMatch++;
+                  }
+                } else if (
+                  (db >= Math.max(dr, dg) + 26 && db >= 42) ||
+                  (dr >= dg * 2.0 && dr - dg >= 38)
+                ) {
+                  coreVividNonOsd++;
+                }
               }
             }
           }
         }
       }
 
-      // 外周が99.2%以上真っ黒であること（デスクトップのタスクバーや左上からのCLIコンソールを除外）
-      if (outerLit > outerTotal * 0.008) return false;
+      // 左上にCLIログインプロンプト等がある場合は除外
+      if (topLeftCliLit >= 4) return false;
 
-      // 文字・ロゴの面積が適正範囲内であること
-      if (innerLit < 6 || innerLit > innerTotal * 0.42) return false;
+      // 外周が98.5%以上暗い背景であること（OSデスクトップのタスクバー・壁紙を除外）
+      if (outerLit > outerTotal * 0.015) return false;
 
-      // 描画領域の重心が画面中央付近にあること（端に寄ったUIや字幕等を除外）
-      const midX = (minX + maxX) * 0.5;
-      const midY = (minY + maxY) * 0.5;
-      if (midX < 50 || midX > 110 || midY < 24 || midY > 66) return false;
+      // 文字・ロゴの面積が適正範囲内であり、明るい文字芯が存在すること
+      if (innerLit < 6 || innerLit > innerTotal * 0.48) return false;
+      if (coreLit < 4) return false;
 
-      // 点灯ピクセルの70%以上がUGREENロゴ色または無信号OSD文字色であり、赤・青系の異色がほぼ無いこと
-      if (osdOrLogoMatch / innerLit < 0.7) return false;
-      if (vividNonOsd / innerLit > 0.08) return false;
+      // 輝度重み付き重心が極端な画面端に寄っていないこと（外れ値ノイズ1ピクセルに影響されない重心計算）
+      const centroidX = weightedSumX / weightTotal;
+      const centroidY = weightedSumY / weightTotal;
+      if (centroidX < 30 || centroidX > 130 || centroidY < 14 || centroidY > 76) return false;
+
+      // 文字芯ピクセルの50%以上がOSD文字色/ロゴ色であり、黄色または緑の色味を含み、青・赤系の異色が少ないこと
+      if (coreOsdMatch / coreLit < 0.5) return false;
+      if (coreTintedMatch < 3 || coreTintedMatch / coreLit < 0.15) return false;
+      if (coreVividNonOsd / coreLit > 0.12) return false;
 
       return true;
     }
@@ -738,6 +786,7 @@
 
     function concealToNoSignal() {
       consecutiveValidFrames = 0;
+      consecutiveStaticOsdFrames = 0;
       if (isSignalVerified) {
         isSignalVerified = false;
         syncNoSignalOverlay();
@@ -759,25 +808,48 @@
       try {
         sampleCtx.drawImage(videoEl, 0, 0, SAMPLE_W, SAMPLE_H);
         const rgba = sampleCtx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
-        const fp = state.customFingerprint ? extractFingerprint(rgba) : null;
+        const fp = extractFingerprint(rgba);
+        const frameMotion = prevFingerprint ? computeFingerprintDiff(fp, prevFingerprint) : 0;
+        prevFingerprint = fp;
 
         // 1. ユーザーが手動記憶した無信号パターン一致 → 即時 No Signal マスク
         const matchedCustom =
-          Boolean(fp && state.customFingerprint) &&
-          computeFingerprintDiff(fp, state.customFingerprint) <= 7.5;
+          Boolean(state.customFingerprint) &&
+          computeFingerprintDiff(fp, state.customFingerprint) <= 9.0;
 
-        // 2. 内蔵の「UGREEN起動ロゴ」または「无信号 / No Signal」一致 → 1フレーム目で即時 No Signal マスク
-        const matchedBuiltIn = matchesCaptureCardSplashOrNoSignal(rgba);
-
-        if (matchedCustom || matchedBuiltIn) {
+        if (matchedCustom) {
           consecutiveBlankFrames = 0;
           concealToNoSignal();
           return;
         }
 
+        // 2. 内蔵の「UGREEN起動ロゴ」「无信号 / No Signal」「カラーバー」一致判定
+        const matchedBuiltIn = matchesCaptureCardSplashOrNoSignal(rgba);
+
+        if (matchedBuiltIn) {
+          consecutiveBlankFrames = 0;
+          consecutiveValidFrames = 0;
+          if (!isSignalVerified) {
+            // 起動直後・待機中は1フレーム目からそのままマスク維持（チラ見えゼロ）
+            return;
+          }
+          // ライブ映像視聴中は静止フレームが3連続（約225ms）続いた時点で無信号マスクへ切替（動画内の偶発一致を防止）
+          if (frameMotion <= 2.8) {
+            consecutiveStaticOsdFrames++;
+            if (consecutiveStaticOsdFrames >= 3) {
+              concealToNoSignal();
+            }
+          } else {
+            consecutiveStaticOsdFrames = 0;
+          }
+          return;
+        }
+
+        consecutiveStaticOsdFrames = 0;
+
         // 3. 完全真っ黒フレームの扱い:
-        //    - 待機中（未表示）の間は「まだ有効映像が来ていない（中国語OSDが出る直前の黒ギャップ）」として待機継続
-        //    - 視聴中に連続して完全無描画になった場合も、中国語OSDが描画される前に先回りして No Signal へ戻す
+        //    - 待機中（未表示）の間は中国語OSDが出る直前の黒ギャップとして待機継続
+        //    - 視聴中に連続して完全無描画になった場合も先回りして No Signal へ戻す
         if (isPureBlankSignalGapFrame(rgba)) {
           consecutiveValidFrames = 0;
           consecutiveBlankFrames++;
@@ -851,6 +923,8 @@
       isSignalVerified = false;
       consecutiveValidFrames = 0;
       consecutiveBlankFrames = 0;
+      consecutiveStaticOsdFrames = 0;
+      prevFingerprint = null;
       syncNoSignalOverlay();
     }
 
@@ -1025,6 +1099,8 @@
         isSignalVerified = false;
         consecutiveValidFrames = 0;
         consecutiveBlankFrames = 0;
+        consecutiveStaticOsdFrames = 0;
+        prevFingerprint = null;
         hideStatus();
         syncNoSignalOverlay();
         videoEl.srcObject = stream;

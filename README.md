@@ -7,14 +7,14 @@ UGREEN等のUSB接続HDMIキャプチャーボード（UVCデバイス）を使�
 [**最新 Releases ページ**](https://github.com/HiMurakami/hdmi-capture-viewer/releases/latest) からお使いの OS 向けのファイルをダウンロードしてすぐに実行できます。
 
 ### Windows
-1. **`HDMI-Capture-Viewer-Setup-1.6.0.exe`** をダウンロードし、ダブルクリックして実行します。
+1. **`HDMI-Capture-Viewer-Setup-1.6.1.exe`** をダウンロードし、ダブルクリックして実行します。
    - ※ 初回起動時に Windows SmartScreen（「WindowsによってPCが保護されました」）が表示された場合は、**「詳細情報」→「実行」** をクリックしてください。
    - 管理者権限不要で自動配置され、そのままアプリが起動します。
 2. **タスクバーにピン留め**：起動中にタスクバー上のアイコンを右クリック → **「タスクバーにピン留めする」** を選択します。
-   - インストーラー不要で使いたい場合は `HDMI-Capture-Viewer-1.6.0-win-x64.zip` を解凍し、`HDMI Capture Viewer.exe` を実行してください。
+   - インストーラー不要で使いたい場合は `HDMI-Capture-Viewer-1.6.1-win-x64.zip` を解凍し、`HDMI Capture Viewer.exe` を実行してください。
 
 ### macOS（Apple Silicon `arm64` / Intel `x64`）
-1. Apple Silicon（M1以降）は **`HDMI-Capture-Viewer-1.6.0-mac-arm64.dmg`**、Intel Mac は **`HDMI-Capture-Viewer-1.6.0-mac-x64.dmg`** をダウンロードして開き、`HDMI Capture Viewer.app` を `Applications` フォルダへドラッグします。
+1. Apple Silicon（M1以降）は **`HDMI-Capture-Viewer-1.6.1-mac-arm64.dmg`**、Intel Mac は **`HDMI-Capture-Viewer-1.6.1-mac-x64.dmg`** をダウンロードして開き、`HDMI Capture Viewer.app` を `Applications` フォルダへドラッグします。
 2. ※ 初回起動時に Gatekeeper の警告が出た場合は、ターミナルで以下を実行するか、「システム設定 ＞ プライバシーとセキュリティ ＞ このまま開く」から許可してください：
    ```bash
    xattr -cr "/Applications/HDMI Capture Viewer.app"
@@ -24,12 +24,12 @@ UGREEN等のUSB接続HDMIキャプチャーボード（UVCデバイス）を使�
 ### Linux（`x64`）
 - **AppImage 版（どのディストリビューションでも単体実行）**：
   ```bash
-  chmod +x HDMI-Capture-Viewer-1.6.0-linux-x64.AppImage
-  ./HDMI-Capture-Viewer-1.6.0-linux-x64.AppImage
+  chmod +x HDMI-Capture-Viewer-1.6.1-linux-x64.AppImage
+  ./HDMI-Capture-Viewer-1.6.1-linux-x64.AppImage
   ```
 - **Debian / Ubuntu 版（`.deb`・ランチャー／ドックへのピン留め対応）**：
   ```bash
-  sudo apt install ./HDMI-Capture-Viewer-1.6.0-linux-x64.deb
+  sudo apt install ./HDMI-Capture-Viewer-1.6.1-linux-x64.deb
   ```
 
 ---
