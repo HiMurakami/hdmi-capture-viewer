@@ -31,12 +31,12 @@
       width: 100vw;
       height: 100vh;
       display: block;
-      object-fit: fill;
+      object-fit: contain;
       background-color: #000000;
       pointer-events: none;
     }
 
-    /* キャプチャーボードの無信号画面（无信号 / No Signal）を覆うスタイリッシュな専用画面 */
+    /* キャプチャーボードの無信号画面（无信号 / No Signal）を覆うスタイリッシュな専用待機画面 */
     #no-signal-overlay {
       position: fixed;
       inset: 0;
@@ -46,7 +46,8 @@
       justify-content: center;
       text-align: center;
       padding: 24px;
-      background: radial-gradient(circle at 50% 48%, #111827 0%, #070b14 58%, #030509 100%);
+      background: radial-gradient(circle at 50% 48%, #0f172a 0%, #070b14 58%, #030509 100%);
+      overflow: hidden;
       opacity: 0;
       visibility: hidden;
       transition: opacity 0.22s ease, visibility 0.22s ease;
@@ -54,9 +55,100 @@
       z-index: 6;
     }
 
+    /* 背面の呼吸するアンビエントグロー（表示中のみGPU合成アニメーション稼働） */
+    #no-signal-overlay::before {
+      content: "";
+      position: absolute;
+      width: min(72vmin, 560px);
+      height: min(72vmin, 560px);
+      border-radius: 50%;
+      background: radial-gradient(
+        circle,
+        rgba(56, 189, 248, 0.16) 0%,
+        rgba(99, 102, 241, 0.08) 42%,
+        rgba(3, 5, 9, 0) 72%
+      );
+      opacity: 0.55;
+      transform: scale(0.92);
+      will-change: transform, opacity;
+    }
+
     #no-signal-overlay.visible {
       opacity: 1;
       visibility: visible;
+    }
+
+    #no-signal-overlay.visible::before {
+      animation: noSignalAmbientGlow 5.6s ease-in-out infinite;
+    }
+
+    .no-signal-content {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      will-change: transform;
+    }
+
+    /* 焼き付き防止も兼ねた緩やかな浮遊モーション */
+    #no-signal-overlay.visible .no-signal-content {
+      animation: noSignalGentleFloat 12s ease-in-out infinite;
+    }
+
+    /* レーダー波紋＋回転スキャンリングの待機アイコン */
+    .no-signal-radar {
+      position: relative;
+      width: clamp(46px, 8.2vmin, 76px);
+      height: clamp(46px, 8.2vmin, 76px);
+      margin-bottom: clamp(12px, 2.2vmin, 22px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .no-signal-ripple {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 1.5px solid rgba(56, 189, 248, 0.55);
+      opacity: 0;
+      will-change: transform, opacity;
+    }
+
+    #no-signal-overlay.visible .no-signal-ripple {
+      animation: noSignalRipple 3.2s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
+    }
+
+    #no-signal-overlay.visible .no-signal-ripple.delay {
+      animation-delay: 1.6s;
+    }
+
+    .no-signal-sweep {
+      position: absolute;
+      inset: 14%;
+      border-radius: 50%;
+      border: 1.5px solid rgba(148, 163, 184, 0.18);
+      border-top-color: rgba(125, 211, 252, 0.88);
+      border-right-color: rgba(56, 189, 248, 0.35);
+      will-change: transform;
+    }
+
+    #no-signal-overlay.visible .no-signal-sweep {
+      animation: noSignalSpin 3.6s linear infinite;
+    }
+
+    .no-signal-core-dot {
+      width: clamp(8px, 1.4vmin, 12px);
+      height: clamp(8px, 1.4vmin, 12px);
+      border-radius: 50%;
+      background: #7dd3fc;
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.85);
+    }
+
+    #no-signal-overlay.visible .no-signal-core-dot {
+      animation: noSignalCorePulse 2s ease-in-out infinite;
     }
 
     .no-signal-brand {
@@ -75,15 +167,33 @@
     }
 
     .no-signal-divider {
-      width: clamp(44px, 8.5vmin, 92px);
-      height: 1px;
+      position: relative;
+      overflow: hidden;
+      width: clamp(64px, 12vmin, 132px);
+      height: 2px;
+      border-radius: 999px;
       margin: clamp(10px, 1.9vmin, 18px) 0 clamp(8px, 1.6vmin, 16px);
+      background: rgba(148, 163, 184, 0.18);
+    }
+
+    .no-signal-divider::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      width: 55%;
+      border-radius: 999px;
       background: linear-gradient(
         90deg,
         rgba(56, 189, 248, 0) 0%,
-        rgba(56, 189, 248, 0.65) 50%,
+        rgba(125, 211, 252, 0.95) 50%,
         rgba(56, 189, 248, 0) 100%
       );
+      transform: translateX(-120%);
+      will-change: transform;
+    }
+
+    #no-signal-overlay.visible .no-signal-divider::after {
+      animation: noSignalDividerScan 2.6s ease-in-out infinite;
     }
 
     .no-signal-title {
@@ -96,6 +206,133 @@
       color: #f8fafc;
       text-shadow: 0 0 32px rgba(56, 189, 248, 0.24), 0 2px 12px rgba(0, 0, 0, 0.75);
       line-height: 1.15;
+    }
+
+    /* 下部のライブ待機インジケータ（波形バー＋ステータス文言） */
+    .no-signal-status-pill {
+      margin-top: clamp(14px, 2.6vmin, 26px);
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.62);
+      border: 1px solid rgba(125, 211, 252, 0.2);
+      color: #94a3b8;
+      font-size: clamp(10px, 1.5vmin, 13px);
+      font-weight: 500;
+      letter-spacing: 0.08em;
+    }
+
+    .no-signal-bars {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      height: 12px;
+    }
+
+    .no-signal-bars span {
+      display: block;
+      width: 2.5px;
+      height: 10px;
+      border-radius: 999px;
+      background: #38bdf8;
+      transform: scaleY(0.35);
+      transform-origin: center;
+      will-change: transform, opacity;
+    }
+
+    #no-signal-overlay.visible .no-signal-bars span {
+      animation: noSignalWaveBar 1.2s ease-in-out infinite;
+    }
+
+    #no-signal-overlay.visible .no-signal-bars span:nth-child(2) {
+      animation-delay: 0.18s;
+    }
+
+    #no-signal-overlay.visible .no-signal-bars span:nth-child(3) {
+      animation-delay: 0.36s;
+    }
+
+    #no-signal-overlay.visible .no-signal-bars span:nth-child(4) {
+      animation-delay: 0.54s;
+    }
+
+    @keyframes noSignalAmbientGlow {
+      0%, 100% {
+        opacity: 0.42;
+        transform: scale(0.9);
+      }
+      50% {
+        opacity: 0.85;
+        transform: scale(1.08);
+      }
+    }
+
+    @keyframes noSignalGentleFloat {
+      0%, 100% {
+        transform: translate3d(0, 0, 0);
+      }
+      25% {
+        transform: translate3d(5px, -6px, 0);
+      }
+      50% {
+        transform: translate3d(0, 5px, 0);
+      }
+      75% {
+        transform: translate3d(-5px, -4px, 0);
+      }
+    }
+
+    @keyframes noSignalRipple {
+      0% {
+        transform: scale(0.38);
+        opacity: 0.85;
+      }
+      100% {
+        transform: scale(1.38);
+        opacity: 0;
+      }
+    }
+
+    @keyframes noSignalSpin {
+      from {
+        transform: rotate(0deg);
+      }
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @keyframes noSignalCorePulse {
+      0%, 100% {
+        transform: scale(0.88);
+        opacity: 0.75;
+      }
+      50% {
+        transform: scale(1.15);
+        opacity: 1;
+      }
+    }
+
+    @keyframes noSignalDividerScan {
+      0% {
+        transform: translateX(-130%);
+      }
+      100% {
+        transform: translateX(250%);
+      }
+    }
+
+    @keyframes noSignalWaveBar {
+      0%, 100% {
+        transform: scaleY(0.32);
+        opacity: 0.45;
+      }
+      50% {
+        transform: scaleY(1);
+        opacity: 1;
+      }
     }
 
     #status {
@@ -189,9 +426,26 @@
   <video id="video" autoplay playsinline muted></video>
 
   <div id="no-signal-overlay">
-    <div class="no-signal-brand">HDMI Capture Viewer</div>
-    <div class="no-signal-divider"></div>
-    <div class="no-signal-title">No Signal</div>
+    <div class="no-signal-content">
+      <div class="no-signal-radar" aria-hidden="true">
+        <span class="no-signal-ripple"></span>
+        <span class="no-signal-ripple delay"></span>
+        <span class="no-signal-sweep"></span>
+        <span class="no-signal-core-dot"></span>
+      </div>
+      <div class="no-signal-brand">HDMI Capture Viewer</div>
+      <div class="no-signal-divider"></div>
+      <div class="no-signal-title">No Signal</div>
+      <div class="no-signal-status-pill">
+        <span class="no-signal-bars" aria-hidden="true">
+          <span></span>
+          <span></span>
+          <span></span>
+          <span></span>
+        </span>
+        <span>STANDBY • WAITING FOR HDMI INPUT</span>
+      </div>
+    </div>
   </div>
 
   <div id="status">
@@ -255,9 +509,12 @@
       return null;
     }
 
+    const savedResolution = localStorage.getItem('resolution');
+    const savedObjectFit = localStorage.getItem('objectFit');
+
     const state = {
-      resolution: '1080p',
-      objectFit: 'fill',
+      resolution: savedResolution && RESOLUTIONS[savedResolution] ? savedResolution : '1080p',
+      objectFit: savedObjectFit === 'fill' ? 'fill' : 'contain',
       selectedDeviceId: localStorage.getItem('selectedDeviceId') || '',
       noSignalCoverEnabled: localStorage.getItem('noSignalCoverEnabled') !== 'false',
       customFingerprint: loadSavedFingerprint(),
@@ -488,8 +745,10 @@
     }
 
     function applyObjectFit(mode, notify = false) {
-      state.objectFit = mode === 'contain' ? 'contain' : 'fill';
+      state.objectFit = mode === 'fill' ? 'fill' : 'contain';
       videoEl.style.objectFit = state.objectFit;
+      localStorage.setItem('objectFit', state.objectFit);
+      window.electronAPI.saveSettings({ objectFit: state.objectFit });
       if (notify) {
         showToast(
           state.objectFit === 'fill'
@@ -613,6 +872,7 @@
         state.selectedDeviceId = trackSettings.deviceId || targetDeviceId;
         if (state.selectedDeviceId) {
           localStorage.setItem('selectedDeviceId', state.selectedDeviceId);
+          window.electronAPI.saveSettings({ selectedDeviceId: state.selectedDeviceId });
         }
 
         if (activeTrack) {
@@ -788,12 +1048,15 @@
     window.electronAPI.onSetResolution((resolution) => {
       if (!RESOLUTIONS[resolution]) return;
       state.resolution = resolution;
+      localStorage.setItem('resolution', resolution);
+      window.electronAPI.saveSettings({ resolution });
       startCapture({ notify: true });
     });
 
     window.electronAPI.onSetDevice((deviceId) => {
       state.selectedDeviceId = deviceId;
       localStorage.setItem('selectedDeviceId', deviceId);
+      window.electronAPI.saveSettings({ selectedDeviceId: deviceId });
       startCapture({ notify: true });
     });
 
@@ -831,6 +1094,7 @@
     window.electronAPI.onToggleNoSignalCover(() => {
       state.noSignalCoverEnabled = !state.noSignalCoverEnabled;
       localStorage.setItem('noSignalCoverEnabled', String(state.noSignalCoverEnabled));
+      window.electronAPI.saveSettings({ noSignalCoverEnabled: state.noSignalCoverEnabled });
       if (state.noSignalCoverEnabled) {
         isInitialFrameCheck = true;
         checkVideoForNoSignal();
@@ -853,6 +1117,7 @@
       state.noSignalCoverEnabled = true;
       localStorage.setItem('noSignalCoverEnabled', 'true');
       localStorage.setItem('customNoSignalFingerprint', JSON.stringify(Array.from(fp)));
+      window.electronAPI.saveSettings({ noSignalCoverEnabled: true });
       isNoSignalDetected = true;
       syncNoSignalOverlay();
       showToast('現在の映像を無信号画面として記憶しました');
@@ -879,9 +1144,39 @@
       }
     });
 
-    // 初期起動（デフォルト: 1080p / object-fit: fill）
-    applyObjectFit('fill', false);
-    startCapture({ notify: false });
+    // 初期起動（settings.json / localStorage から前回設定を復元、デフォルト: 1080p / object-fit: contain）
+    (async function bootstrap() {
+      try {
+        const persisted = await window.electronAPI.getSettings();
+        if (persisted && typeof persisted === 'object') {
+          if (persisted.resolution && RESOLUTIONS[persisted.resolution]) {
+            state.resolution = persisted.resolution;
+            localStorage.setItem('resolution', state.resolution);
+          }
+          if (persisted.objectFit === 'fill' || persisted.objectFit === 'contain') {
+            state.objectFit = persisted.objectFit;
+          }
+          if (persisted.selectedDeviceId) {
+            state.selectedDeviceId = persisted.selectedDeviceId;
+          } else if (state.selectedDeviceId) {
+            window.electronAPI.saveSettings({ selectedDeviceId: state.selectedDeviceId });
+          }
+          if (typeof persisted.noSignalCoverEnabled === 'boolean') {
+            // 既存の localStorage 明示設定がある場合は初回同期で尊重
+            if (localStorage.getItem('noSignalCoverEnabled') === null) {
+              state.noSignalCoverEnabled = persisted.noSignalCoverEnabled;
+            } else {
+              window.electronAPI.saveSettings({
+                noSignalCoverEnabled: state.noSignalCoverEnabled,
+              });
+            }
+          }
+        }
+      } catch (_) {}
+
+      applyObjectFit(state.objectFit, false);
+      startCapture({ notify: false });
+    })();
   </script>
 </body>
 </html>

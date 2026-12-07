@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   endWindowDrag: () => ipcRenderer.send('window-drag-end'),
   toggleMaximize: () => ipcRenderer.send('toggle-maximize'),
   showContextMenu: (state) => ipcRenderer.send('show-context-menu', state),
+  getSettings: () => ipcRenderer.invoke('get-settings'),
+  saveSettings: (partial) => ipcRenderer.send('save-settings', partial),
 
   onWindowStateChanged: (callback) => {
     ipcRenderer.on('window-state-changed', (_event, windowState) => callback(windowState));
