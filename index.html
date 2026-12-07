@@ -34,6 +34,14 @@
       object-fit: contain;
       background-color: #000000;
       pointer-events: none;
+      opacity: 1;
+      transition: opacity 0.16s ease;
+    }
+
+    /* No Signal 表示中は背後の生映像を即座に完全透明化し、中国語OSDの1フレーム漏れも遮断 */
+    #video.concealed {
+      opacity: 0 !important;
+      transition: none !important;
     }
 
     /* キャプチャーボードの無信号画面（无信号 / No Signal）を覆うスタイリッシュな専用待機画面 */
@@ -50,7 +58,8 @@
       overflow: hidden;
       opacity: 0;
       visibility: hidden;
-      transition: opacity 0.22s ease, visibility 0.22s ease;
+      /* 有効映像へ切り替わる（非表示になる）時だけ滑らかにフェードアウト */
+      transition: opacity 0.18s ease, visibility 0s linear 0.18s;
       pointer-events: none;
       z-index: 6;
     }
@@ -76,6 +85,8 @@
     #no-signal-overlay.visible {
       opacity: 1;
       visibility: visible;
+      /* 無信号カバーON時は0msで即時不透明化し、中国語OSDの透過チラ見えを完全に防止 */
+      transition: none;
     }
 
     #no-signal-overlay.visible::before {
@@ -423,9 +434,9 @@
   </style>
 </head>
 <body>
-  <video id="video" autoplay playsinline muted></video>
+  <video id="video" class="concealed" autoplay playsinline muted></video>
 
-  <div id="no-signal-overlay">
+  <div id="no-signal-overlay" class="visible">
     <div class="no-signal-content">
       <div class="no-signal-radar" aria-hidden="true">
         <span class="no-signal-ripple"></span>
@@ -448,7 +459,7 @@
     </div>
   </div>
 
-  <div id="status">
+  <div id="status" class="hidden">
     <div id="status-title">映像入力を初期化しています...</div>
     <div id="status-detail">右クリックで設定メニューを開けます</div>
   </div>
@@ -474,12 +485,14 @@
     const RESIZE_EDGE_MARGIN = 8;
     const RESTORE_DRAG_THRESHOLD_PX = 5;
 
-    // 軽量無信号検知用定数（500ms間隔・160x90オフスクリーンキャンバス、CPU負荷 < 0.01%）
+    // 軽量・高速な有効信号確認用定数（75ms間隔・160x90オフスクリーンキャンバス、CPU負荷 < 0.1%）
     const SAMPLE_W = 160;
     const SAMPLE_H = 90;
     const FINGERPRINT_W = 32;
     const FINGERPRINT_H = 18;
-    const NO_SIGNAL_CHECK_INTERVAL_MS = 500;
+    const NO_SIGNAL_CHECK_INTERVAL_MS = 75;
+    const REQUIRED_VALID_FRAMES_TO_REVEAL = 5; // 約375ms連続で有効HDMI映像を確認してから表示
+    const BLANK_FRAMES_TO_CONCEAL = 3; // 信号断直後の真っ黒ギャップ（約225ms）でOSD描画前に先回りマスク
 
     const videoEl = document.getElementById('video');
     const noSignalOverlayEl = document.getElementById('no-signal-overlay');
@@ -497,9 +510,15 @@
       willReadFrequently: true,
     });
 
-    function loadSavedFingerprint() {
+    function storageKey(slotIndex, baseKey) {
+      return slotIndex === 0 ? baseKey : `win${slotIndex}:${baseKey}`;
+    }
+
+    function loadSavedFingerprint(slotIndex = 0) {
       try {
-        const raw = localStorage.getItem('customNoSignalFingerprint');
+        const raw =
+          localStorage.getItem(storageKey(slotIndex, 'customNoSignalFingerprint')) ||
+          (slotIndex > 0 ? localStorage.getItem('customNoSignalFingerprint') : null);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length === FINGERPRINT_W * FINGERPRINT_H * 3) {
@@ -509,36 +528,34 @@
       return null;
     }
 
-    const savedResolution = localStorage.getItem('resolution');
-    const savedObjectFit = localStorage.getItem('objectFit');
-
     const state = {
-      resolution: savedResolution && RESOLUTIONS[savedResolution] ? savedResolution : '1080p',
-      objectFit: savedObjectFit === 'fill' ? 'fill' : 'contain',
-      selectedDeviceId: localStorage.getItem('selectedDeviceId') || '',
-      noSignalCoverEnabled: localStorage.getItem('noSignalCoverEnabled') !== 'false',
-      customFingerprint: loadSavedFingerprint(),
+      slotIndex: 0,
+      excludeDeviceIds: [],
+      resolution: '1080p',
+      objectFit: 'contain',
+      selectedDeviceId: '',
+      noSignalCoverEnabled: true,
+      customFingerprint: null,
       devices: [],
     };
 
     let isExpanded = false;
     let isLocked = false;
-    let isNoSignalDetected = false;
-    let consecutiveNoSignalHits = 0;
-    let isInitialFrameCheck = true;
-    let prevFingerprint = null;
+    // デフォルトは「有効信号未確認（No Signal表示）」とし、有効なHDMI映像を確認できた時だけ映像を出す
+    let isSignalVerified = false;
+    let consecutiveValidFrames = 0;
+    let consecutiveBlankFrames = 0;
     let currentStream = null;
     let toastTimer = null;
     let dragGesture = null;
     let streamSwitchQueue = Promise.resolve();
 
     function syncNoSignalOverlay() {
-      const shouldShow =
-        state.noSignalCoverEnabled &&
-        isNoSignalDetected &&
-        Boolean(currentStream) &&
-        statusEl.classList.contains('hidden');
-      noSignalOverlayEl.classList.toggle('visible', shouldShow);
+      const hasFatalStatus = !statusEl.classList.contains('hidden');
+      const shouldCover =
+        state.noSignalCoverEnabled && !hasFatalStatus && (!currentStream || !isSignalVerified);
+      noSignalOverlayEl.classList.toggle('visible', shouldCover);
+      videoEl.classList.toggle('concealed', shouldCover || hasFatalStatus);
     }
 
     // 160x90 RGBA から 32x18 RGB フィンガープリント（1728バイト）を生成
@@ -582,8 +599,10 @@
       return diff / a.length;
     }
 
-    // UGREEN等の「黒背景 + 中央に黄色っぽい静止文字 (无信号 / No Signal)」を極小負荷で判定
-    function matchesBuiltInYellowNoSignal(rgba) {
+    // UGREEN等のキャプチャーボードが出力する内蔵画面を極小負荷で判定:
+    //  1) 起動時の「黒背景 + 中央ライムグリーン/グリーン『UGREEN』ロゴ」
+    //  2) 無信号時の「黒背景 + 中央クリームイエロー/白黄色『无信号 / No Signal』文字」
+    function matchesCaptureCardSplashOrNoSignal(rgba) {
       // 四隅付近の平均から黒レベル基準値（フルレンジ 0 / リミテッドレンジ 16 等）を取得
       const cornerCoords = [
         [2, 2],
@@ -604,20 +623,25 @@
       bgG /= cornerCoords.length;
       bgB /= cornerCoords.length;
 
-      // 背景自体が暗い黒系でなければ対象外
-      if (Math.max(bgR, bgG, bgB) > 36 || Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) > 16) {
+      // 背景自体が均一な暗い黒系でなければ対象外
+      if (Math.max(bgR, bgG, bgB) > 38 || Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB) > 18) {
         return false;
       }
 
-      const marginX = 12; // 左右 7.5%（大文字の低解像度OSDでも収まり、かつ左上のCLIプロンプトは確実に捉える幅）
-      const marginY = 8; // 上下 9%（OSタスクバー領域を含む）
+      const marginX = 16; // 左右 10%（左上のCLIプロンプトやデスクトップ端UIを確実に捉え、中央ロゴは収まる幅）
+      const marginY = 12; // 上下 13.3%（OSタスクバー・メニューバー領域を含む）
 
       let outerTotal = 0;
       let outerLit = 0;
       let innerTotal = 0;
       let innerLit = 0;
-      let innerYellow = 0;
-      let innerOtherColor = 0;
+      let osdOrLogoMatch = 0;
+      let vividNonOsd = 0;
+
+      let minX = SAMPLE_W;
+      let maxX = -1;
+      let minY = SAMPLE_H;
+      let maxY = -1;
 
       for (let y = 0; y < SAMPLE_H; y++) {
         const inOuterY = y < marginY || y >= SAMPLE_H - marginY;
@@ -643,85 +667,145 @@
             innerTotal++;
             if (maxDelta > 20) {
               innerLit++;
-              // 黄色〜アンバー系文字（低解像度スケーリングのにじみ・暗い境界も含む）の比率判定
-              if (
-                dr >= 18 &&
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+
+              // A) 「无信号 / No Signal」系: 黄色〜クリームイエロー〜オフホワイト文字（高輝度時のB成分上昇も許容）
+              const isWarmOsdText =
+                dr >= 16 &&
                 dg >= 16 &&
-                dg >= dr * 0.5 &&
+                dg >= dr * 0.55 &&
                 dr >= dg * 0.55 &&
-                db <= Math.min(dr, dg) * 0.68 &&
-                Math.min(dr, dg) - db >= 10
+                db <= Math.max(dr, dg) + 12 &&
+                db - Math.min(dr, dg) <= 16;
+
+              // B) 「UGREEN」起動ロゴ系: ライムグリーン〜ブランドグリーン文字（G優勢・低B）
+              const isUgreenSplashLogo =
+                dg >= 20 &&
+                dg >= db + 12 &&
+                db <= dg * 0.78 &&
+                dr <= dg * 1.15;
+
+              if (isWarmOsdText || isUgreenSplashLogo) {
+                osdOrLogoMatch++;
+              } else if (
+                (db >= dg + 22 && db >= 32) ||
+                (dr >= dg * 1.65 && dr - dg >= 28)
               ) {
-                innerYellow++;
-              } else if (db - Math.max(dr, dg) >= 25 || Math.abs(dr - dg) >= 65) {
-                // 青・赤・マゼンタ等の鮮やかなUI色
-                innerOtherColor++;
+                // 鮮やかな青・紫・赤・マゼンタ等の一般映像・UI色
+                vividNonOsd++;
               }
             }
           }
         }
       }
 
-      // 外周が99%以上真っ黒であること（デスクトップのタスクバーや左上からのCLIコンソールを除外）
-      if (outerLit > outerTotal * 0.01) return false;
+      // 外周が99.2%以上真っ黒であること（デスクトップのタスクバーや左上からのCLIコンソールを除外）
+      if (outerLit > outerTotal * 0.008) return false;
 
-      // 低解像度で大きく引き伸ばされた文字（最大45%面積）から小さい文字まで幅広く許容し、黄色主体であること
-      if (innerLit < 8 || innerLit > innerTotal * 0.45) return false;
-      if (innerYellow < 6 || innerYellow / innerLit < 0.35) return false;
-      if (innerOtherColor > innerYellow * 0.25) return false;
+      // 文字・ロゴの面積が適正範囲内であること
+      if (innerLit < 6 || innerLit > innerTotal * 0.42) return false;
+
+      // 描画領域の重心が画面中央付近にあること（端に寄ったUIや字幕等を除外）
+      const midX = (minX + maxX) * 0.5;
+      const midY = (minY + maxY) * 0.5;
+      if (midX < 50 || midX > 110 || midY < 24 || midY > 66) return false;
+
+      // 点灯ピクセルの70%以上がUGREENロゴ色または無信号OSD文字色であり、赤・青系の異色がほぼ無いこと
+      if (osdOrLogoMatch / innerLit < 0.7) return false;
+      if (vividNonOsd / innerLit > 0.08) return false;
 
       return true;
     }
 
+    // HDMIケーブル抜線直後や起動直後にキャプチャーボードが一瞬出力する「完全無描画の真っ黒フレーム」を判定
+    function isPureBlankSignalGapFrame(rgba) {
+      let litPixels = 0;
+      const totalBytes = SAMPLE_W * SAMPLE_H * 4;
+      for (let idx = 0; idx < totalBytes; idx += 4) {
+        if (rgba[idx] > 22 || rgba[idx + 1] > 22 || rgba[idx + 2] > 22) {
+          litPixels++;
+          // CLIのカーソルや小さなプロンプト文字でも数ピクセル以上光るため即座に有効画面と判定可能
+          if (litPixels >= 4) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    function concealToNoSignal() {
+      consecutiveValidFrames = 0;
+      if (isSignalVerified) {
+        isSignalVerified = false;
+        syncNoSignalOverlay();
+      }
+    }
+
     function checkVideoForNoSignal() {
-      if (
-        document.hidden ||
-        !state.noSignalCoverEnabled ||
-        !currentStream ||
-        videoEl.readyState < 2 ||
-        videoEl.videoWidth === 0
-      ) {
+      if (!state.noSignalCoverEnabled) {
+        return;
+      }
+      if (!currentStream || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+        concealToNoSignal();
+        return;
+      }
+      if (document.hidden) {
         return;
       }
 
       try {
         sampleCtx.drawImage(videoEl, 0, 0, SAMPLE_W, SAMPLE_H);
         const rgba = sampleCtx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
-        const fp = extractFingerprint(rgba);
+        const fp = state.customFingerprint ? extractFingerprint(rgba) : null;
 
-        // 1. ユーザーが手動記憶した無信号パターンがあれば最優先で一致判定
+        // 1. ユーザーが手動記憶した無信号パターン一致 → 即時 No Signal マスク
         const matchedCustom =
-          state.customFingerprint && computeFingerprintDiff(fp, state.customFingerprint) <= 7.5;
+          Boolean(fp && state.customFingerprint) &&
+          computeFingerprintDiff(fp, state.customFingerprint) <= 7.5;
 
-        // 2. 内蔵の黄色静止文字「无信号 / No Signal」判定（静止確認付き）
-        const frameMotion = prevFingerprint ? computeFingerprintDiff(fp, prevFingerprint) : 0;
-        const isStaticFrame = isInitialFrameCheck || frameMotion <= 2.2;
-        const matchedBuiltIn = isStaticFrame && matchesBuiltInYellowNoSignal(rgba);
-
-        prevFingerprint = fp;
+        // 2. 内蔵の「UGREEN起動ロゴ」または「无信号 / No Signal」一致 → 1フレーム目で即時 No Signal マスク
+        const matchedBuiltIn = matchesCaptureCardSplashOrNoSignal(rgba);
 
         if (matchedCustom || matchedBuiltIn) {
-          consecutiveNoSignalHits++;
-          // ストリーム開始直後は即座に適用して中国語の一瞬のチラ見えも防ぎ、視聴中は2連続一致（約0.5〜1秒静止）で適用
-          const requiredHits = isInitialFrameCheck || matchedCustom ? 1 : 2;
-          if (consecutiveNoSignalHits >= requiredHits && !isNoSignalDetected) {
-            isNoSignalDetected = true;
-            syncNoSignalOverlay();
+          consecutiveBlankFrames = 0;
+          concealToNoSignal();
+          return;
+        }
+
+        // 3. 完全真っ黒フレームの扱い:
+        //    - 待機中（未表示）の間は「まだ有効映像が来ていない（中国語OSDが出る直前の黒ギャップ）」として待機継続
+        //    - 視聴中に連続して完全無描画になった場合も、中国語OSDが描画される前に先回りして No Signal へ戻す
+        if (isPureBlankSignalGapFrame(rgba)) {
+          consecutiveValidFrames = 0;
+          consecutiveBlankFrames++;
+          if (!isSignalVerified || consecutiveBlankFrames >= BLANK_FRAMES_TO_CONCEAL) {
+            concealToNoSignal();
           }
-        } else {
-          consecutiveNoSignalHits = 0;
-          if (isNoSignalDetected) {
-            // 信号が来たら遅延ゼロで即座に映像を表示
-            isNoSignalDetected = false;
+          return;
+        }
+
+        // 4. 中国語OSDでも真っ黒ギャップでもない「本物のHDMI映像フレーム」を確認
+        consecutiveBlankFrames = 0;
+        if (!isSignalVerified) {
+          consecutiveValidFrames++;
+          if (consecutiveValidFrames >= REQUIRED_VALID_FRAMES_TO_REVEAL) {
+            isSignalVerified = true;
             syncNoSignalOverlay();
           }
         }
-
-        isInitialFrameCheck = false;
       } catch (_) {}
     }
 
     setInterval(checkVideoForNoSignal, NO_SIGNAL_CHECK_INTERVAL_MS);
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        checkVideoForNoSignal();
+      }
+    });
 
     function showStatus(title, detail = '右クリックで設定メニューを開けます') {
       statusTitleEl.textContent = title;
@@ -747,7 +831,7 @@
     function applyObjectFit(mode, notify = false) {
       state.objectFit = mode === 'fill' ? 'fill' : 'contain';
       videoEl.style.objectFit = state.objectFit;
-      localStorage.setItem('objectFit', state.objectFit);
+      localStorage.setItem(storageKey(state.slotIndex, 'objectFit'), state.objectFit);
       window.electronAPI.saveSettings({ objectFit: state.objectFit });
       if (notify) {
         showToast(
@@ -764,9 +848,9 @@
         currentStream = null;
       }
       videoEl.srcObject = null;
-      isNoSignalDetected = false;
-      consecutiveNoSignalHits = 0;
-      prevFingerprint = null;
+      isSignalVerified = false;
+      consecutiveValidFrames = 0;
+      consecutiveBlankFrames = 0;
       syncNoSignalOverlay();
     }
 
@@ -781,9 +865,27 @@
       return state.devices;
     }
 
-    function choosePreferredDevice(devices) {
+    function choosePreferredDevice(devices, excludeIds = []) {
       if (devices.length === 0) return '';
+      const excludeSet = new Set(excludeIds);
 
+      // 1. このウィンドウ枠に明示保存されており、かつ他ウィンドウと競合していないデバイスを最優先
+      if (state.selectedDeviceId && !excludeSet.has(state.selectedDeviceId)) {
+        const saved = devices.find((d) => d.deviceId === state.selectedDeviceId);
+        if (saved) return saved.deviceId;
+      }
+
+      // 2. 他ウィンドウで未使用の HDMI/UVC キャプチャーボードを優先選択
+      const unusedCaptureCard = devices.find(
+        (d) => !excludeSet.has(d.deviceId) && CAPTURE_DEVICE_PATTERN.test(d.label)
+      );
+      if (unusedCaptureCard) return unusedCaptureCard.deviceId;
+
+      // 3. 他ウィンドウで未使用の任意のビデオデバイスを選択
+      const anyUnused = devices.find((d) => !excludeSet.has(d.deviceId));
+      if (anyUnused) return anyUnused.deviceId;
+
+      // 4. すべて使用中（単一デバイスのmacOS共有等）の場合は保存済みまたはキャプチャーボードへフォールバック
       if (state.selectedDeviceId) {
         const saved = devices.find((d) => d.deviceId === state.selectedDeviceId);
         if (saved) return saved.deviceId;
@@ -847,12 +949,41 @@
           return;
         }
 
-        let targetDeviceId = hasDeviceLabels ? choosePreferredDevice(devices) : '';
-        let stream = await openVideoStream(targetDeviceId, state.resolution);
+        // 最新設定から他ウィンドウで使用中のデバイス一覧を同期
+        try {
+          const latestMeta = await window.electronAPI.getSettings();
+          if (latestMeta && Array.isArray(latestMeta.excludeDeviceIds)) {
+            state.excludeDeviceIds = latestMeta.excludeDeviceIds;
+          }
+        } catch (_) {}
+
+        let targetDeviceId = hasDeviceLabels
+          ? choosePreferredDevice(devices, state.excludeDeviceIds)
+          : '';
+        let stream = null;
+        try {
+          stream = await openVideoStream(targetDeviceId, state.resolution);
+        } catch (openErr) {
+          // Windows等で指定UVCデバイスが別ウィンドウに排他ロックされている場合、別デバイスへ自動フェイルオーバー試行
+          const isBusyErr =
+            openErr && (openErr.name === 'NotReadableError' || openErr.name === 'TrackStartError');
+          if (isBusyErr && devices.length > 1) {
+            const fallbackExcludes = [...state.excludeDeviceIds, targetDeviceId].filter(Boolean);
+            const altId = choosePreferredDevice(devices, fallbackExcludes);
+            if (altId && altId !== targetDeviceId) {
+              targetDeviceId = altId;
+              stream = await openVideoStream(targetDeviceId, state.resolution);
+            } else {
+              throw openErr;
+            }
+          } else {
+            throw openErr;
+          }
+        }
 
         if (!hasDeviceLabels) {
           devices = await refreshVideoDevices();
-          const preferredId = choosePreferredDevice(devices);
+          const preferredId = choosePreferredDevice(devices, state.excludeDeviceIds);
           const openedTrack = stream.getVideoTracks()[0];
           const openedId = openedTrack?.getSettings?.().deviceId || '';
 
@@ -871,7 +1002,10 @@
 
         state.selectedDeviceId = trackSettings.deviceId || targetDeviceId;
         if (state.selectedDeviceId) {
-          localStorage.setItem('selectedDeviceId', state.selectedDeviceId);
+          localStorage.setItem(
+            storageKey(state.slotIndex, 'selectedDeviceId'),
+            state.selectedDeviceId
+          );
           window.electronAPI.saveSettings({ selectedDeviceId: state.selectedDeviceId });
         }
 
@@ -887,10 +1021,14 @@
           });
         }
 
-        isInitialFrameCheck = true;
+        // ストリーム開始直後は必ず No Signal マスクを維持したまま裏でフレーム検証を開始
+        isSignalVerified = false;
+        consecutiveValidFrames = 0;
+        consecutiveBlankFrames = 0;
+        hideStatus();
+        syncNoSignalOverlay();
         videoEl.srcObject = stream;
         await videoEl.play();
-        hideStatus();
         checkVideoForNoSignal();
 
         if (notify) {
@@ -910,10 +1048,13 @@
         }
       } catch (err) {
         console.error('Failed to start video capture:', err);
-        const detail =
-          err && err.name === 'NotAllowedError'
-            ? 'OSのシステム設定でカメラへのアクセスを許可してください'
-            : '右クリックメニューから別の入力デバイスまたは解像度を選択してください';
+        let detail = '右クリックメニューから別の入力デバイスまたは解像度を選択してください';
+        if (err && err.name === 'NotAllowedError') {
+          detail = 'OSのシステム設定でカメラへのアクセスを許可してください';
+        } else if (err && (err.name === 'NotReadableError' || err.name === 'TrackStartError')) {
+          detail =
+            '選択したキャプチャデバイスは他のウィンドウまたは別アプリで使用中です。右クリックメニューの「入力デバイス」から別のデバイスを選択してください';
+        }
         showStatus('映像の取得に失敗しました', detail);
       }
     }
@@ -1048,14 +1189,14 @@
     window.electronAPI.onSetResolution((resolution) => {
       if (!RESOLUTIONS[resolution]) return;
       state.resolution = resolution;
-      localStorage.setItem('resolution', resolution);
+      localStorage.setItem(storageKey(state.slotIndex, 'resolution'), resolution);
       window.electronAPI.saveSettings({ resolution });
       startCapture({ notify: true });
     });
 
     window.electronAPI.onSetDevice((deviceId) => {
       state.selectedDeviceId = deviceId;
-      localStorage.setItem('selectedDeviceId', deviceId);
+      localStorage.setItem(storageKey(state.slotIndex, 'selectedDeviceId'), deviceId);
       window.electronAPI.saveSettings({ selectedDeviceId: deviceId });
       startCapture({ notify: true });
     });
@@ -1093,13 +1234,20 @@
 
     window.electronAPI.onToggleNoSignalCover(() => {
       state.noSignalCoverEnabled = !state.noSignalCoverEnabled;
-      localStorage.setItem('noSignalCoverEnabled', String(state.noSignalCoverEnabled));
+      localStorage.setItem(
+        storageKey(state.slotIndex, 'noSignalCoverEnabled'),
+        String(state.noSignalCoverEnabled)
+      );
       window.electronAPI.saveSettings({ noSignalCoverEnabled: state.noSignalCoverEnabled });
       if (state.noSignalCoverEnabled) {
-        isInitialFrameCheck = true;
+        isSignalVerified = false;
+        consecutiveValidFrames = 0;
+        consecutiveBlankFrames = 0;
+        syncNoSignalOverlay();
         checkVideoForNoSignal();
+      } else {
+        syncNoSignalOverlay();
       }
-      syncNoSignalOverlay();
       showToast(
         state.noSignalCoverEnabled ? '無信号画面の差し替え: オン' : '無信号画面の差し替え: オフ'
       );
@@ -1115,22 +1263,37 @@
       const fp = extractFingerprint(rgba);
       state.customFingerprint = fp;
       state.noSignalCoverEnabled = true;
-      localStorage.setItem('noSignalCoverEnabled', 'true');
-      localStorage.setItem('customNoSignalFingerprint', JSON.stringify(Array.from(fp)));
+      localStorage.setItem(storageKey(state.slotIndex, 'noSignalCoverEnabled'), 'true');
+      localStorage.setItem(
+        storageKey(state.slotIndex, 'customNoSignalFingerprint'),
+        JSON.stringify(Array.from(fp))
+      );
       window.electronAPI.saveSettings({ noSignalCoverEnabled: true });
-      isNoSignalDetected = true;
+      isSignalVerified = false;
+      consecutiveValidFrames = 0;
       syncNoSignalOverlay();
       showToast('現在の映像を無信号画面として記憶しました');
     });
 
     window.electronAPI.onResetNoSignalReference(() => {
       state.customFingerprint = null;
-      localStorage.removeItem('customNoSignalFingerprint');
-      isNoSignalDetected = false;
-      consecutiveNoSignalHits = 0;
+      localStorage.removeItem(storageKey(state.slotIndex, 'customNoSignalFingerprint'));
+      isSignalVerified = false;
+      consecutiveValidFrames = 0;
+      consecutiveBlankFrames = 0;
       syncNoSignalOverlay();
       checkVideoForNoSignal();
       showToast('無信号パターンを自動判定に戻しました');
+    });
+
+    // キーボードショートカット: Cmd/Ctrl + N で新規ウィンドウを開く
+    window.addEventListener('keydown', (event) => {
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
+        if (event.key.toLowerCase() === 'n') {
+          event.preventDefault();
+          window.electronAPI.openNewWindow();
+        }
+      }
     });
 
     navigator.mediaDevices.addEventListener('devicechange', async () => {
@@ -1144,37 +1307,59 @@
       }
     });
 
-    // 初期起動（settings.json / localStorage から前回設定を復元、デフォルト: 1080p / object-fit: contain）
+    // 初期起動（settings.json / スロット別 localStorage から前回設定を復元、デフォルト: 1080p / object-fit: contain）
     (async function bootstrap() {
       try {
         const persisted = await window.electronAPI.getSettings();
         if (persisted && typeof persisted === 'object') {
+          if (typeof persisted.slotIndex === 'number') {
+            state.slotIndex = persisted.slotIndex;
+          }
+          if (Array.isArray(persisted.excludeDeviceIds)) {
+            state.excludeDeviceIds = persisted.excludeDeviceIds;
+          }
+
+          const slotRes = localStorage.getItem(storageKey(state.slotIndex, 'resolution'));
+          const slotFit = localStorage.getItem(storageKey(state.slotIndex, 'objectFit'));
+          const slotDev = localStorage.getItem(storageKey(state.slotIndex, 'selectedDeviceId'));
+          const slotCover = localStorage.getItem(
+            storageKey(state.slotIndex, 'noSignalCoverEnabled')
+          );
+
+          state.customFingerprint = loadSavedFingerprint(state.slotIndex);
+
           if (persisted.resolution && RESOLUTIONS[persisted.resolution]) {
             state.resolution = persisted.resolution;
-            localStorage.setItem('resolution', state.resolution);
+          } else if (slotRes && RESOLUTIONS[slotRes]) {
+            state.resolution = slotRes;
           }
+
           if (persisted.objectFit === 'fill' || persisted.objectFit === 'contain') {
             state.objectFit = persisted.objectFit;
+          } else if (slotFit === 'fill' || slotFit === 'contain') {
+            state.objectFit = slotFit;
           }
+
           if (persisted.selectedDeviceId) {
             state.selectedDeviceId = persisted.selectedDeviceId;
-          } else if (state.selectedDeviceId) {
-            window.electronAPI.saveSettings({ selectedDeviceId: state.selectedDeviceId });
+          } else if (slotDev) {
+            state.selectedDeviceId = slotDev;
+            window.electronAPI.saveSettings({ selectedDeviceId: slotDev });
           }
-          if (typeof persisted.noSignalCoverEnabled === 'boolean') {
-            // 既存の localStorage 明示設定がある場合は初回同期で尊重
-            if (localStorage.getItem('noSignalCoverEnabled') === null) {
-              state.noSignalCoverEnabled = persisted.noSignalCoverEnabled;
-            } else {
-              window.electronAPI.saveSettings({
-                noSignalCoverEnabled: state.noSignalCoverEnabled,
-              });
-            }
+
+          if (slotCover !== null) {
+            state.noSignalCoverEnabled = slotCover !== 'false';
+            window.electronAPI.saveSettings({
+              noSignalCoverEnabled: state.noSignalCoverEnabled,
+            });
+          } else if (typeof persisted.noSignalCoverEnabled === 'boolean') {
+            state.noSignalCoverEnabled = persisted.noSignalCoverEnabled;
           }
         }
       } catch (_) {}
 
       applyObjectFit(state.objectFit, false);
+      syncNoSignalOverlay();
       startCapture({ notify: false });
     })();
   </script>

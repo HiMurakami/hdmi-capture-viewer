@@ -13,6 +13,7 @@ const path = require('path');
 
 const APP_ID = 'com.himurakami.hdmi-capture-viewer';
 const SNAP_TOP_THRESHOLD_PX = 10;
+const NEW_WINDOW_CASCADE_PX = 36;
 
 const RESOLUTIONS = {
   '4k': { width: 3840, height: 2160, label: '4K (3840×2160)' },
@@ -28,19 +29,13 @@ if (process.platform === 'win32') {
   app.setAppUserModelId(APP_ID);
 }
 
-let mainWindow = null;
+// ウィンドウごとの独立コンテキスト管理 (win.id -> WindowContext)
+const windowContexts = new Map();
 let dragState = null;
-let normalSize = { width: 1280, height: 720 };
-let normalPosition = null; // { x, y } | null
-let isCustomFullScreen = false;
-let zOrderMode = 'normal'; // 'normal' | 'top' | 'bottom'
-let isWindowLocked = false;
-let isContextMenuOpen = false;
-let isApplyingWindowBounds = false;
 let win32ZOrderHelper = null;
 let saveSettingsTimer = null;
 
-const DEFAULT_SETTINGS = {
+const DEFAULT_SLOT_SETTINGS = {
   resolution: '1080p',
   objectFit: 'contain',
   selectedDeviceId: '',
@@ -51,54 +46,114 @@ const DEFAULT_SETTINGS = {
   windowBounds: null,
 };
 
-let persistedSettings = { ...DEFAULT_SETTINGS };
+// settingsStore.windows[slotIndex] に各ウィンドウ枠（1枚目、2枚目…）の設定を保持
+let settingsStore = {
+  windows: [{ ...DEFAULT_SLOT_SETTINGS }],
+};
+let settingsLoaded = false;
+
+function getCtx(win) {
+  if (!win || win.isDestroyed()) return null;
+  return windowContexts.get(win.id) || null;
+}
+
+function getAllOpenWindows() {
+  const list = [];
+  for (const ctx of windowContexts.values()) {
+    if (ctx.win && !ctx.win.isDestroyed()) {
+      list.push(ctx);
+    }
+  }
+  return list.sort((a, b) => a.slotIndex - b.slotIndex);
+}
+
+function allocateNextSlotIndex() {
+  const usedSlots = new Set(getAllOpenWindows().map((c) => c.slotIndex));
+  let idx = 0;
+  while (usedSlots.has(idx)) {
+    idx++;
+  }
+  return idx;
+}
+
+function sanitizeSlotSettings(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_SLOT_SETTINGS };
+  }
+  return {
+    resolution: RESOLUTIONS[raw.resolution] ? raw.resolution : DEFAULT_SLOT_SETTINGS.resolution,
+    objectFit: raw.objectFit === 'fill' ? 'fill' : 'contain',
+    selectedDeviceId: typeof raw.selectedDeviceId === 'string' ? raw.selectedDeviceId : '',
+    noSignalCoverEnabled: raw.noSignalCoverEnabled !== false,
+    zOrderMode: ['normal', 'top', 'bottom'].includes(raw.zOrderMode) ? raw.zOrderMode : 'normal',
+    isWindowLocked: Boolean(raw.isWindowLocked),
+    isFullScreen: Boolean(raw.isFullScreen),
+    windowBounds:
+      raw.windowBounds &&
+      typeof raw.windowBounds.width === 'number' &&
+      typeof raw.windowBounds.height === 'number'
+        ? {
+            x: typeof raw.windowBounds.x === 'number' ? Math.round(raw.windowBounds.x) : undefined,
+            y: typeof raw.windowBounds.y === 'number' ? Math.round(raw.windowBounds.y) : undefined,
+            width: Math.max(320, Math.round(raw.windowBounds.width)),
+            height: Math.max(180, Math.round(raw.windowBounds.height)),
+          }
+        : null,
+  };
+}
 
 function getSettingsFilePath() {
   return path.join(app.getPath('userData'), 'settings.json');
 }
 
-function loadPersistedSettings() {
+function ensureSettingsLoaded() {
+  if (settingsLoaded) return settingsStore;
+  settingsLoaded = true;
   try {
     const filePath = getSettingsFilePath();
     if (!fs.existsSync(filePath)) {
-      persistedSettings = { ...DEFAULT_SETTINGS };
-      return persistedSettings;
+      settingsStore = { windows: [{ ...DEFAULT_SLOT_SETTINGS }] };
+      return settingsStore;
     }
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') {
-      persistedSettings = { ...DEFAULT_SETTINGS };
-      return persistedSettings;
+    if (parsed && typeof parsed === 'object') {
+      if (Array.isArray(parsed.windows) && parsed.windows.length > 0) {
+        settingsStore = {
+          windows: parsed.windows.map((item) => sanitizeSlotSettings(item)),
+        };
+      } else {
+        // v1.5.0 単一ウィンドウ形式からの互換マイグレーション
+        settingsStore = {
+          windows: [sanitizeSlotSettings(parsed)],
+        };
+      }
     }
-
-    persistedSettings = {
-      resolution: RESOLUTIONS[parsed.resolution] ? parsed.resolution : DEFAULT_SETTINGS.resolution,
-      objectFit: parsed.objectFit === 'fill' ? 'fill' : 'contain',
-      selectedDeviceId:
-        typeof parsed.selectedDeviceId === 'string' ? parsed.selectedDeviceId : '',
-      noSignalCoverEnabled: parsed.noSignalCoverEnabled !== false,
-      zOrderMode: ['normal', 'top', 'bottom'].includes(parsed.zOrderMode)
-        ? parsed.zOrderMode
-        : 'normal',
-      isWindowLocked: Boolean(parsed.isWindowLocked),
-      isFullScreen: Boolean(parsed.isFullScreen),
-      windowBounds:
-        parsed.windowBounds &&
-        typeof parsed.windowBounds.width === 'number' &&
-        typeof parsed.windowBounds.height === 'number'
-          ? {
-              x: typeof parsed.windowBounds.x === 'number' ? Math.round(parsed.windowBounds.x) : undefined,
-              y: typeof parsed.windowBounds.y === 'number' ? Math.round(parsed.windowBounds.y) : undefined,
-              width: Math.max(320, Math.round(parsed.windowBounds.width)),
-              height: Math.max(180, Math.round(parsed.windowBounds.height)),
-            }
-          : null,
-    };
   } catch (err) {
     console.error('Failed to load settings.json:', err);
-    persistedSettings = { ...DEFAULT_SETTINGS };
+    settingsStore = { windows: [{ ...DEFAULT_SLOT_SETTINGS }] };
   }
-  return persistedSettings;
+  return settingsStore;
+}
+
+function getSlotSettings(slotIndex, baseSlotForDefaults = 0) {
+  ensureSettingsLoaded();
+  if (settingsStore.windows[slotIndex]) {
+    return { ...settingsStore.windows[slotIndex] };
+  }
+  // 新しい2枚目以降のウィンドウ初回生成時は、1枚目の表示方法・解像度設定を引き継ぎつつデバイスと座標は空にする
+  const base = settingsStore.windows[baseSlotForDefaults] || DEFAULT_SLOT_SETTINGS;
+  const created = {
+    ...DEFAULT_SLOT_SETTINGS,
+    resolution: base.resolution || DEFAULT_SLOT_SETTINGS.resolution,
+    objectFit: base.objectFit || DEFAULT_SLOT_SETTINGS.objectFit,
+    noSignalCoverEnabled: base.noSignalCoverEnabled !== false,
+    selectedDeviceId: '',
+    isFullScreen: false,
+    windowBounds: null,
+  };
+  settingsStore.windows[slotIndex] = created;
+  return { ...created };
 }
 
 function flushSaveSettingsSync() {
@@ -109,14 +164,23 @@ function flushSaveSettingsSync() {
   try {
     const filePath = getSettingsFilePath();
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(persistedSettings, null, 2), 'utf8');
+    // 先頭スロットの主要項目はトップレベルにも併記し後方互換性を保つ
+    const primary = settingsStore.windows[0] || DEFAULT_SLOT_SETTINGS;
+    const payload = {
+      ...primary,
+      windows: settingsStore.windows.map((s) => sanitizeSlotSettings(s)),
+    };
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
   } catch (err) {
     console.error('Failed to write settings.json:', err);
   }
 }
 
-function updatePersistedSettings(patch, { immediate = false } = {}) {
-  persistedSettings = { ...persistedSettings, ...patch };
+function updateSlotSettings(slotIndex, patch, { immediate = false } = {}) {
+  ensureSettingsLoaded();
+  const prev = settingsStore.windows[slotIndex] || getSlotSettings(slotIndex);
+  settingsStore.windows[slotIndex] = sanitizeSlotSettings({ ...prev, ...patch });
+
   if (immediate) {
     flushSaveSettingsSync();
     return;
@@ -130,8 +194,31 @@ function updatePersistedSettings(patch, { immediate = false } = {}) {
   }, 200);
 }
 
-function resolveRestoredWindowBounds(savedBounds) {
+function resolveRestoredWindowBounds(savedBounds, cascadeOffset = 0, referenceWindow = null) {
   if (!savedBounds || !savedBounds.width || !savedBounds.height) {
+    if (referenceWindow && !referenceWindow.isDestroyed()) {
+      const refBounds = referenceWindow.getBounds();
+      const display = screen.getDisplayMatching(refBounds);
+      const wa = display.workArea;
+      const w = Math.min(Math.max(320, refBounds.width), Math.round(wa.width * 0.9));
+      const h = Math.min(Math.max(180, refBounds.height), Math.round(wa.height * 0.9));
+      const x = Math.min(refBounds.x + NEW_WINDOW_CASCADE_PX, wa.x + wa.width - w);
+      const y = Math.min(refBounds.y + NEW_WINDOW_CASCADE_PX, wa.y + wa.height - h);
+      return { x: Math.max(wa.x, x), y: Math.max(wa.y, y), width: w, height: h };
+    }
+    if (cascadeOffset > 0) {
+      const wa = screen.getPrimaryDisplay().workArea;
+      const w = Math.min(1280, Math.round(wa.width * 0.9));
+      const h = Math.min(720, Math.round(wa.height * 0.9));
+      const baseX = Math.round(wa.x + (wa.width - w) / 2);
+      const baseY = Math.round(wa.y + (wa.height - h) / 2);
+      return {
+        x: Math.min(baseX + cascadeOffset, wa.x + wa.width - w),
+        y: Math.min(baseY + cascadeOffset, wa.y + wa.height - h),
+        width: w,
+        height: h,
+      };
+    }
     return { width: 1280, height: 720 };
   }
 
@@ -158,27 +245,6 @@ function resolveRestoredWindowBounds(savedBounds) {
   }
 
   return { x: savedBounds.x, y: savedBounds.y, width, height };
-}
-
-function captureCurrentNormalBounds(win) {
-  if (!win || win.isDestroyed() || isWindowExpanded(win) || win.isMinimized()) return;
-  const bounds = win.getBounds();
-  const display = screen.getDisplayMatching(bounds);
-  if (
-    bounds.width < display.workArea.width * 0.96 ||
-    bounds.height < display.workArea.height * 0.96
-  ) {
-    normalSize = { width: bounds.width, height: bounds.height };
-    normalPosition = { x: bounds.x, y: bounds.y };
-    updatePersistedSettings({
-      windowBounds: {
-        x: bounds.x,
-        y: bounds.y,
-        width: bounds.width,
-        height: bounds.height,
-      },
-    });
-  }
 }
 
 function getWindowIconPath() {
@@ -246,12 +312,10 @@ function setPlatformBottomMode(win, enableBottom) {
     const helper = ensureWin32ZOrderHelper();
     if (helper && helper.stdin && !helper.stdin.destroyed) {
       const hwnd = getWin32HwndString(win);
-      // 1 = HWND_BOTTOM, 0 = HWND_TOP
       helper.stdin.write(`${hwnd} ${enableBottom ? '1' : '0'}\n`);
     }
   } else if (process.platform === 'darwin') {
     if (enableBottom) {
-      // kCGNormalWindowLevel (0) - 1 で通常ウィンドウ群より背面・デスクトップより前面に維持
       win.setAlwaysOnTop(true, 'normal', -1);
     } else {
       win.setAlwaysOnTop(false);
@@ -265,9 +329,10 @@ function setPlatformBottomMode(win, enableBottom) {
 }
 
 function syncWindowZOrder(win) {
-  if (!win || win.isDestroyed()) return;
+  const ctx = getCtx(win);
+  if (!ctx) return;
 
-  if (zOrderMode === 'top') {
+  if (ctx.zOrderMode === 'top') {
     if (process.platform === 'darwin') {
       win.setAlwaysOnTop(true, 'floating');
     } else if (process.platform === 'win32') {
@@ -278,7 +343,7 @@ function syncWindowZOrder(win) {
     return;
   }
 
-  if (zOrderMode === 'bottom') {
+  if (ctx.zOrderMode === 'bottom') {
     if (process.platform !== 'darwin') {
       win.setAlwaysOnTop(false);
     }
@@ -287,7 +352,7 @@ function syncWindowZOrder(win) {
   }
 
   // zOrderMode === 'normal'
-  if (process.platform === 'win32' && isCustomFullScreen) {
+  if (process.platform === 'win32' && ctx.isCustomFullScreen) {
     win.setAlwaysOnTop(true, 'screen-saver');
   } else {
     win.setAlwaysOnTop(false);
@@ -298,9 +363,10 @@ function syncWindowZOrder(win) {
 }
 
 function applySizeLockIfNeeded(win) {
-  if (!win || win.isDestroyed()) return;
+  const ctx = getCtx(win);
+  if (!ctx) return;
 
-  if (isWindowLocked) {
+  if (ctx.isWindowLocked) {
     const bounds = win.getBounds();
     win.setMinimumSize(bounds.width, bounds.height);
     win.setMaximumSize(bounds.width, bounds.height);
@@ -317,15 +383,16 @@ function applySizeLockIfNeeded(win) {
 }
 
 function withUnlockedSize(win, fn) {
-  if (!win || win.isDestroyed()) return;
-  if (isWindowLocked) {
+  const ctx = getCtx(win);
+  if (!ctx) return;
+  if (ctx.isWindowLocked) {
     win.setMinimumSize(320, 180);
     win.setMaximumSize(0, 0);
   }
   try {
     fn();
   } finally {
-    if (isWindowLocked) {
+    if (ctx.isWindowLocked) {
       applySizeLockIfNeeded(win);
     }
   }
@@ -363,20 +430,44 @@ function fitSizeToWorkArea(targetWidth, targetHeight, workArea) {
 }
 
 function isWindowExpanded(win) {
-  if (!win || win.isDestroyed()) return false;
+  const ctx = getCtx(win);
+  if (!ctx) return false;
   return (
-    isCustomFullScreen ||
+    ctx.isCustomFullScreen ||
     win.isMaximized() ||
     win.isFullScreen() ||
     (process.platform === 'darwin' && win.isSimpleFullScreen())
   );
 }
 
+function captureCurrentNormalBounds(win) {
+  const ctx = getCtx(win);
+  if (!ctx || isWindowExpanded(win) || win.isMinimized()) return;
+  const bounds = win.getBounds();
+  const display = screen.getDisplayMatching(bounds);
+  if (
+    bounds.width < display.workArea.width * 0.96 ||
+    bounds.height < display.workArea.height * 0.96
+  ) {
+    ctx.normalSize = { width: bounds.width, height: bounds.height };
+    ctx.normalPosition = { x: bounds.x, y: bounds.y };
+    updateSlotSettings(ctx.slotIndex, {
+      windowBounds: {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+      },
+    });
+  }
+}
+
 function sendWindowState(win) {
-  if (!win || win.isDestroyed()) return;
+  const ctx = getCtx(win);
+  if (!ctx) return;
   win.webContents.send('window-state-changed', {
     isExpanded: isWindowExpanded(win),
-    isLocked: isWindowLocked,
+    isLocked: ctx.isWindowLocked,
   });
 }
 
@@ -385,11 +476,11 @@ function sendSnapPreview(win, active) {
   win.webContents.send('snap-preview-changed', Boolean(active));
 }
 
-// 各OSのタスクバー / メニューバー / パネルの上まで覆う全画面表示へ移行する
 function enterCustomFullScreen(win, targetDisplay) {
-  if (!win || win.isDestroyed() || isApplyingWindowBounds) return;
-  isApplyingWindowBounds = true;
-  const savedNormal = { ...normalSize };
+  const ctx = getCtx(win);
+  if (!ctx || ctx.isApplyingWindowBounds) return;
+  ctx.isApplyingWindowBounds = true;
+  const savedNormal = { ...ctx.normalSize };
 
   try {
     const display = targetDisplay || screen.getDisplayMatching(win.getBounds());
@@ -404,18 +495,18 @@ function enterCustomFullScreen(win, targetDisplay) {
           width: Math.min(savedNormal.width || 1280, display.workArea.width - 40),
           height: Math.min(savedNormal.height || 720, display.workArea.height - 40),
         });
-        isCustomFullScreen = true;
+        ctx.isCustomFullScreen = true;
         win.setSimpleFullScreen(true);
         syncWindowZOrder(win);
       } else if (process.platform === 'linux') {
         if (win.isMaximized()) win.unmaximize();
-        isCustomFullScreen = true;
+        ctx.isCustomFullScreen = true;
         win.setFullScreen(true);
         syncWindowZOrder(win);
       } else {
         if (win.isFullScreen()) win.setFullScreen(false);
         if (win.isMaximized()) win.unmaximize();
-        isCustomFullScreen = true;
+        ctx.isCustomFullScreen = true;
         syncWindowZOrder(win);
         win.setBounds({
           x: display.bounds.x,
@@ -426,19 +517,19 @@ function enterCustomFullScreen(win, targetDisplay) {
       }
     });
   } finally {
-    normalSize = savedNormal;
-    isApplyingWindowBounds = false;
-    updatePersistedSettings({ isFullScreen: true });
+    ctx.normalSize = savedNormal;
+    ctx.isApplyingWindowBounds = false;
+    updateSlotSettings(ctx.slotIndex, { isFullScreen: true });
     sendSnapPreview(win, false);
     sendWindowState(win);
   }
 }
 
-// 全画面から通常ウィンドウサイズへ戻す（メニュー・ダブルクリック用）
 function exitCustomFullScreen(win) {
-  if (!win || win.isDestroyed() || isApplyingWindowBounds) return;
-  isApplyingWindowBounds = true;
-  const savedNormal = { ...normalSize };
+  const ctx = getCtx(win);
+  if (!ctx || ctx.isApplyingWindowBounds) return;
+  ctx.isApplyingWindowBounds = true;
+  const savedNormal = { ...ctx.normalSize };
 
   try {
     const display = screen.getDisplayMatching(win.getBounds());
@@ -455,7 +546,7 @@ function exitCustomFullScreen(win) {
         win.unmaximize();
       }
 
-      isCustomFullScreen = false;
+      ctx.isCustomFullScreen = false;
       syncWindowZOrder(win);
 
       const restoreWidth = Math.max(
@@ -472,9 +563,9 @@ function exitCustomFullScreen(win) {
       win.setBounds({ x, y, width: restoreWidth, height: restoreHeight });
     });
   } finally {
-    normalSize = savedNormal;
-    isApplyingWindowBounds = false;
-    updatePersistedSettings({ isFullScreen: false });
+    ctx.normalSize = savedNormal;
+    ctx.isApplyingWindowBounds = false;
+    updateSlotSettings(ctx.slotIndex, { isFullScreen: false });
     captureCurrentNormalBounds(win);
     sendSnapPreview(win, false);
     sendWindowState(win);
@@ -491,16 +582,17 @@ function toggleFullScreenWindow(win) {
 }
 
 function applyResolutionWindowSize(win, resolutionKey) {
-  if (!win || win.isDestroyed()) return;
+  const ctx = getCtx(win);
+  if (!ctx) return;
   const target = RESOLUTIONS[resolutionKey] || RESOLUTIONS['1080p'];
   const currentBounds = win.getBounds();
   const display = screen.getDisplayMatching(currentBounds);
   const fitted = fitSizeToWorkArea(target.width, target.height, display.workArea);
 
-  normalSize = { width: fitted.width, height: fitted.height };
+  ctx.normalSize = { width: fitted.width, height: fitted.height };
 
   if (!isWindowExpanded(win)) {
-    isApplyingWindowBounds = true;
+    ctx.isApplyingWindowBounds = true;
     try {
       const centerX = currentBounds.x + Math.round(currentBounds.width / 2);
       const centerY = currentBounds.y + Math.round(currentBounds.height / 2);
@@ -528,24 +620,51 @@ function applyResolutionWindowSize(win, resolutionKey) {
         });
       });
     } finally {
-      isApplyingWindowBounds = false;
+      ctx.isApplyingWindowBounds = false;
     }
   }
 }
 
-function createWindow() {
-  const restored = loadPersistedSettings();
-  zOrderMode = restored.zOrderMode;
-  isWindowLocked = restored.isWindowLocked;
+function getDevicesUsedByOtherWindows(excludeWinId) {
+  const used = [];
+  for (const [id, ctx] of windowContexts.entries()) {
+    if (id !== excludeWinId && ctx.win && !ctx.win.isDestroyed() && ctx.activeDeviceId) {
+      used.push({
+        deviceId: ctx.activeDeviceId,
+        slotIndex: ctx.slotIndex,
+      });
+    }
+  }
+  return used;
+}
 
-  const initialBounds = resolveRestoredWindowBounds(restored.windowBounds);
-  normalSize = { width: initialBounds.width, height: initialBounds.height };
-  if (typeof initialBounds.x === 'number' && typeof initialBounds.y === 'number') {
-    normalPosition = { x: initialBounds.x, y: initialBounds.y };
+function createWindow(options = {}) {
+  const { referenceWindow = null, preferredDeviceId = '' } = options;
+  const slotIndex = allocateNextSlotIndex();
+  const refCtx = referenceWindow ? getCtx(referenceWindow) : null;
+  const restored = getSlotSettings(slotIndex, refCtx ? refCtx.slotIndex : 0);
+
+  if (preferredDeviceId) {
+    restored.selectedDeviceId = preferredDeviceId;
   }
 
+  // 新しく追加で開いた2枚目以降のウィンドウで未保存または親ウィンドウが全画面中の場合は通常ウィンドウでカスケード表示
+  const cascadeOffset = slotIndex * NEW_WINDOW_CASCADE_PX;
+  const refForCascade =
+    referenceWindow && !referenceWindow.isDestroyed() && !isWindowExpanded(referenceWindow)
+      ? referenceWindow
+      : null;
+  const initialBounds = resolveRestoredWindowBounds(
+    restored.windowBounds,
+    cascadeOffset,
+    refForCascade
+  );
+
+  const windowTitle =
+    slotIndex === 0 ? 'HDMI Capture Viewer' : `HDMI Capture Viewer (${slotIndex + 1})`;
+
   const windowOptions = {
-    title: 'HDMI Capture Viewer',
+    title: windowTitle,
     width: initialBounds.width,
     height: initialBounds.height,
     minWidth: 320,
@@ -574,163 +693,216 @@ function createWindow() {
     windowOptions.y = initialBounds.y;
   }
 
-  mainWindow = new BrowserWindow(windowOptions);
+  const win = new BrowserWindow(windowOptions);
 
-  mainWindow.setMenuBarVisibility(false);
+  const ctx = {
+    slotIndex,
+    win,
+    normalSize: { width: initialBounds.width, height: initialBounds.height },
+    normalPosition:
+      typeof initialBounds.x === 'number' && typeof initialBounds.y === 'number'
+        ? { x: initialBounds.x, y: initialBounds.y }
+        : null,
+    isCustomFullScreen: false,
+    zOrderMode: restored.zOrderMode,
+    isWindowLocked: restored.isWindowLocked,
+    isContextMenuOpen: false,
+    isApplyingWindowBounds: false,
+    activeDeviceId: restored.selectedDeviceId || '',
+    preferredDeviceOverride: preferredDeviceId || '',
+  };
 
-  // 保存されていた重なり順・全画面・固定状態を復元
-  if (restored.isFullScreen) {
-    enterCustomFullScreen(mainWindow);
+  windowContexts.set(win.id, ctx);
+  win.setMenuBarVisibility(false);
+
+  // 初回スロットのみ前回全画面状態を自動復元（2枚目以降の追加窓は操作しやすい通常窓で開く）
+  if (restored.isFullScreen && slotIndex === 0 && !referenceWindow) {
+    enterCustomFullScreen(win);
   } else {
-    syncWindowZOrder(mainWindow);
+    syncWindowZOrder(win);
   }
-  if (isWindowLocked) {
-    applySizeLockIfNeeded(mainWindow);
+  if (ctx.isWindowLocked) {
+    applySizeLockIfNeeded(win);
   }
 
-  // 通常ウィンドウ時の手動リサイズ・移動位置を記憶
   const scheduleBoundsCapture = () => {
+    const currentCtx = getCtx(win);
     if (
-      !mainWindow ||
-      mainWindow.isDestroyed() ||
-      isApplyingWindowBounds ||
-      isWindowLocked ||
-      dragState
+      !currentCtx ||
+      currentCtx.isApplyingWindowBounds ||
+      currentCtx.isWindowLocked ||
+      (dragState && dragState.win === win)
     ) {
       return;
     }
     setTimeout(() => {
+      const latestCtx = getCtx(win);
       if (
-        !mainWindow ||
-        mainWindow.isDestroyed() ||
-        isApplyingWindowBounds ||
-        isWindowLocked ||
-        dragState
+        !latestCtx ||
+        latestCtx.isApplyingWindowBounds ||
+        latestCtx.isWindowLocked ||
+        (dragState && dragState.win === win)
       ) {
         return;
       }
-      captureCurrentNormalBounds(mainWindow);
+      captureCurrentNormalBounds(win);
     }, 80);
   };
 
-  mainWindow.on('resize', scheduleBoundsCapture);
-  mainWindow.on('move', scheduleBoundsCapture);
+  win.on('resize', scheduleBoundsCapture);
+  win.on('move', scheduleBoundsCapture);
 
-  // Win+↑ 等でOS側から最大化された場合もタスクバー前面全画面に統一する
-  mainWindow.on('maximize', () => {
-    if (!mainWindow || mainWindow.isDestroyed() || isApplyingWindowBounds) return;
-    if (isWindowLocked) {
-      mainWindow.unmaximize();
+  win.on('maximize', () => {
+    const currentCtx = getCtx(win);
+    if (!currentCtx || currentCtx.isApplyingWindowBounds) return;
+    if (currentCtx.isWindowLocked) {
+      win.unmaximize();
       return;
     }
-    const display = screen.getDisplayMatching(mainWindow.getBounds());
+    const display = screen.getDisplayMatching(win.getBounds());
     setImmediate(() => {
-      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()) {
-        enterCustomFullScreen(mainWindow, display);
+      if (!win.isDestroyed() && win.isMaximized()) {
+        enterCustomFullScreen(win, display);
       }
     });
   });
 
-  mainWindow.on('enter-full-screen', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (process.platform === 'win32' && !isApplyingWindowBounds) {
-      const display = screen.getDisplayMatching(mainWindow.getBounds());
+  win.on('enter-full-screen', () => {
+    const currentCtx = getCtx(win);
+    if (!currentCtx) return;
+    if (process.platform === 'win32' && !currentCtx.isApplyingWindowBounds) {
+      const display = screen.getDisplayMatching(win.getBounds());
       setImmediate(() => {
-        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()) {
-          enterCustomFullScreen(mainWindow, display);
+        if (!win.isDestroyed() && win.isFullScreen()) {
+          enterCustomFullScreen(win, display);
         }
       });
     } else {
-      sendWindowState(mainWindow);
+      sendWindowState(win);
     }
   });
 
-  mainWindow.on('leave-full-screen', () => {
-    if (!isApplyingWindowBounds) {
-      isCustomFullScreen = false;
-      updatePersistedSettings({ isFullScreen: false });
+  win.on('leave-full-screen', () => {
+    const currentCtx = getCtx(win);
+    if (!currentCtx) return;
+    if (!currentCtx.isApplyingWindowBounds) {
+      currentCtx.isCustomFullScreen = false;
+      updateSlotSettings(currentCtx.slotIndex, { isFullScreen: false });
     }
-    sendWindowState(mainWindow);
+    sendWindowState(win);
   });
 
-  // フォーカス変更時のZオーダー維持:
-  // - 最背面モード時 (Windows): クリックで前面に上がっても即座に最背面へ戻す（右クリックメニュー表示中は除く）
-  // - 通常モードの全画面中 (Windows): 同一モニター上で Alt+Tab 等を使った場合は他ウィンドウを前に出せるようにする
-  mainWindow.on('focus', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (zOrderMode === 'bottom') {
-      if (!isContextMenuOpen && process.platform === 'win32') {
+  win.on('focus', () => {
+    const currentCtx = getCtx(win);
+    if (!currentCtx) return;
+    if (currentCtx.zOrderMode === 'bottom') {
+      if (!currentCtx.isContextMenuOpen && process.platform === 'win32') {
         setTimeout(() => {
-          if (mainWindow && !mainWindow.isDestroyed() && zOrderMode === 'bottom' && !isContextMenuOpen) {
-            setPlatformBottomMode(mainWindow, true);
+          const latestCtx = getCtx(win);
+          if (latestCtx && latestCtx.zOrderMode === 'bottom' && !latestCtx.isContextMenuOpen) {
+            setPlatformBottomMode(win, true);
           }
         }, 30);
       }
       return;
     }
-    if (process.platform === 'win32' && isCustomFullScreen && zOrderMode === 'normal') {
-      syncWindowZOrder(mainWindow);
+    if (
+      process.platform === 'win32' &&
+      currentCtx.isCustomFullScreen &&
+      currentCtx.zOrderMode === 'normal'
+    ) {
+      syncWindowZOrder(win);
     }
   });
 
-  mainWindow.on('blur', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (zOrderMode === 'bottom' && process.platform === 'win32') {
-      setPlatformBottomMode(mainWindow, true);
+  win.on('blur', () => {
+    const currentCtx = getCtx(win);
+    if (!currentCtx) return;
+    if (currentCtx.zOrderMode === 'bottom' && process.platform === 'win32') {
+      setPlatformBottomMode(win, true);
       return;
     }
-    if (process.platform === 'win32' && isCustomFullScreen && zOrderMode === 'normal') {
+    if (
+      process.platform === 'win32' &&
+      currentCtx.isCustomFullScreen &&
+      currentCtx.zOrderMode === 'normal'
+    ) {
       const cursor = screen.getCursorScreenPoint();
       const cursorDisplay = screen.getDisplayNearestPoint(cursor);
-      const windowDisplay = screen.getDisplayMatching(mainWindow.getBounds());
+      const windowDisplay = screen.getDisplayMatching(win.getBounds());
       if (cursorDisplay.id === windowDisplay.id) {
-        mainWindow.setAlwaysOnTop(false);
+        win.setAlwaysOnTop(false);
       }
     }
   });
 
-  mainWindow.webContents.on('did-finish-load', () => sendWindowState(mainWindow));
+  win.webContents.on('did-finish-load', () => sendWindowState(win));
 
-  mainWindow.loadFile(path.join(__dirname, 'index.html'));
+  win.loadFile(path.join(__dirname, 'index.html'));
 
-  mainWindow.on('close', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      const expanded = isWindowExpanded(mainWindow);
-      if (!expanded && !mainWindow.isMinimized()) {
-        const b = mainWindow.getBounds();
-        persistedSettings.windowBounds = {
-          x: b.x,
-          y: b.y,
-          width: b.width,
-          height: b.height,
-        };
-      } else if (normalPosition && normalSize) {
-        persistedSettings.windowBounds = {
-          x: normalPosition.x,
-          y: normalPosition.y,
-          width: normalSize.width,
-          height: normalSize.height,
-        };
-      }
-      persistedSettings.isFullScreen = expanded;
-      persistedSettings.zOrderMode = zOrderMode;
-      persistedSettings.isWindowLocked = isWindowLocked;
-      flushSaveSettingsSync();
+  win.on('close', () => {
+    const currentCtx = getCtx(win);
+    if (!currentCtx || win.isDestroyed()) return;
+    const expanded = isWindowExpanded(win);
+    let boundsToSave = null;
+    if (!expanded && !win.isMinimized()) {
+      const b = win.getBounds();
+      boundsToSave = { x: b.x, y: b.y, width: b.width, height: b.height };
+    } else if (currentCtx.normalPosition && currentCtx.normalSize) {
+      boundsToSave = {
+        x: currentCtx.normalPosition.x,
+        y: currentCtx.normalPosition.y,
+        width: currentCtx.normalSize.width,
+        height: currentCtx.normalSize.height,
+      };
     }
+
+    const patch = {
+      isFullScreen: expanded,
+      zOrderMode: currentCtx.zOrderMode,
+      isWindowLocked: currentCtx.isWindowLocked,
+    };
+    if (boundsToSave) {
+      patch.windowBounds = boundsToSave;
+    }
+    updateSlotSettings(currentCtx.slotIndex, patch, { immediate: true });
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-    dragState = null;
+  win.on('closed', () => {
+    if (dragState && dragState.win === win) {
+      dragState = null;
+    }
+    windowContexts.delete(win.id);
   });
+
+  return win;
 }
 
-ipcMain.handle('get-settings', () => {
-  return { ...persistedSettings };
+ipcMain.handle('get-settings', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const ctx = getCtx(win);
+  const slotIndex = ctx ? ctx.slotIndex : 0;
+  const slotSettings = getSlotSettings(slotIndex);
+
+  if (ctx && ctx.preferredDeviceOverride) {
+    slotSettings.selectedDeviceId = ctx.preferredDeviceOverride;
+    ctx.preferredDeviceOverride = '';
+  }
+
+  const usedByOthers = getDevicesUsedByOtherWindows(win ? win.id : -1).map((u) => u.deviceId);
+  return {
+    ...slotSettings,
+    slotIndex,
+    excludeDeviceIds: usedByOthers,
+  };
 });
 
-ipcMain.on('save-settings', (_event, partial = {}) => {
+ipcMain.on('save-settings', (event, partial = {}) => {
   if (!partial || typeof partial !== 'object') return;
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const ctx = getCtx(win);
+  if (!ctx) return;
+
   const patch = {};
   if (typeof partial.resolution === 'string' && RESOLUTIONS[partial.resolution]) {
     patch.resolution = partial.resolution;
@@ -740,19 +912,30 @@ ipcMain.on('save-settings', (_event, partial = {}) => {
   }
   if (typeof partial.selectedDeviceId === 'string') {
     patch.selectedDeviceId = partial.selectedDeviceId;
+    ctx.activeDeviceId = partial.selectedDeviceId;
   }
   if (typeof partial.noSignalCoverEnabled === 'boolean') {
     patch.noSignalCoverEnabled = partial.noSignalCoverEnabled;
   }
   if (Object.keys(patch).length > 0) {
-    updatePersistedSettings(patch);
+    updateSlotSettings(ctx.slotIndex, patch);
   }
+});
+
+ipcMain.on('open-new-window', (event, payload = {}) => {
+  const senderWin = BrowserWindow.fromWebContents(event.sender);
+  createWindow({
+    referenceWindow: senderWin,
+    preferredDeviceId:
+      payload && typeof payload.deviceId === 'string' ? payload.deviceId : '',
+  });
 });
 
 // 通常ウィンドウのドラッグ開始
 ipcMain.on('window-drag-start', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win.isDestroyed() || isWindowLocked || isWindowExpanded(win)) {
+  const ctx = getCtx(win);
+  if (!ctx || ctx.isWindowLocked || isWindowExpanded(win)) {
     dragState = null;
     return;
   }
@@ -768,7 +951,8 @@ ipcMain.on('window-drag-start', (event) => {
 // 全画面状態からドラッグで掴んだ際、即座に小さいウィンドウに戻してカーソル下に配置し移動を開始する
 ipcMain.on('restore-and-drag-start', (event, payload = {}) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win.isDestroyed() || isWindowLocked) return;
+  const ctx = getCtx(win);
+  if (!ctx || ctx.isWindowLocked) return;
 
   const cursor = screen.getCursorScreenPoint();
   const display = screen.getDisplayNearestPoint(cursor);
@@ -776,11 +960,13 @@ ipcMain.on('restore-and-drag-start', (event, payload = {}) => {
 
   const maxRestoreW = Math.round(workArea.width * 0.85);
   const maxRestoreH = Math.round(workArea.height * 0.85);
-  const restoreWidth = Math.max(320, Math.min(normalSize.width || 1280, maxRestoreW));
-  const restoreHeight = Math.max(180, Math.min(normalSize.height || 720, maxRestoreH));
+  const restoreWidth = Math.max(320, Math.min(ctx.normalSize.width || 1280, maxRestoreW));
+  const restoreHeight = Math.max(180, Math.min(ctx.normalSize.height || 720, maxRestoreH));
 
-  const ratioX = typeof payload.ratioX === 'number' ? Math.max(0.1, Math.min(0.9, payload.ratioX)) : 0.5;
-  const ratioY = typeof payload.ratioY === 'number' ? Math.max(0.05, Math.min(0.85, payload.ratioY)) : 0.15;
+  const ratioX =
+    typeof payload.ratioX === 'number' ? Math.max(0.1, Math.min(0.9, payload.ratioX)) : 0.5;
+  const ratioY =
+    typeof payload.ratioY === 'number' ? Math.max(0.05, Math.min(0.85, payload.ratioY)) : 0.15;
 
   const newBounds = {
     x: Math.round(cursor.x - restoreWidth * ratioX),
@@ -789,7 +975,7 @@ ipcMain.on('restore-and-drag-start', (event, payload = {}) => {
     height: restoreHeight,
   };
 
-  isApplyingWindowBounds = true;
+  ctx.isApplyingWindowBounds = true;
   try {
     if (process.platform === 'darwin' && win.isSimpleFullScreen()) {
       win.setSimpleFullScreen(false);
@@ -801,7 +987,7 @@ ipcMain.on('restore-and-drag-start', (event, payload = {}) => {
       win.unmaximize();
     }
 
-    isCustomFullScreen = false;
+    ctx.isCustomFullScreen = false;
     syncWindowZOrder(win);
     win.setBounds(newBounds);
 
@@ -812,15 +998,20 @@ ipcMain.on('restore-and-drag-start', (event, payload = {}) => {
       snapCandidate: false,
     };
   } finally {
-    isApplyingWindowBounds = false;
-    updatePersistedSettings({ isFullScreen: false });
+    ctx.isApplyingWindowBounds = false;
+    updateSlotSettings(ctx.slotIndex, { isFullScreen: false });
     sendSnapPreview(win, false);
     sendWindowState(win);
   }
 });
 
 ipcMain.on('window-drag-move', () => {
-  if (!dragState || !dragState.win || dragState.win.isDestroyed() || isWindowLocked) {
+  if (!dragState || !dragState.win || dragState.win.isDestroyed()) {
+    dragState = null;
+    return;
+  }
+  const ctx = getCtx(dragState.win);
+  if (!ctx || ctx.isWindowLocked) {
     dragState = null;
     return;
   }
@@ -836,7 +1027,7 @@ ipcMain.on('window-drag-move', () => {
     height: dragState.startBounds.height,
   });
 
-  if (zOrderMode === 'bottom' && process.platform === 'win32') {
+  if (ctx.zOrderMode === 'bottom' && process.platform === 'win32') {
     setPlatformBottomMode(dragState.win, true);
   }
 
@@ -855,12 +1046,14 @@ ipcMain.on('window-drag-end', () => {
   }
 
   const win = dragState.win;
+  const ctx = getCtx(win);
   const shouldSnap = dragState.snapCandidate;
   dragState = null;
 
   sendSnapPreview(win, false);
+  if (!ctx) return;
 
-  if (!isWindowLocked) {
+  if (!ctx.isWindowLocked) {
     const cursor = screen.getCursorScreenPoint();
     const display = screen.getDisplayNearestPoint(cursor);
     if (shouldSnap || cursor.y <= display.bounds.y + SNAP_TOP_THRESHOLD_PX) {
@@ -871,14 +1064,15 @@ ipcMain.on('window-drag-end', () => {
 
   captureCurrentNormalBounds(win);
 
-  if (zOrderMode === 'bottom') {
+  if (ctx.zOrderMode === 'bottom') {
     syncWindowZOrder(win);
   }
 });
 
 ipcMain.on('toggle-maximize', (event) => {
-  if (isWindowLocked) return;
   const win = BrowserWindow.fromWebContents(event.sender);
+  const ctx = getCtx(win);
+  if (!ctx || ctx.isWindowLocked) return;
   toggleFullScreenWindow(win);
 });
 
@@ -889,7 +1083,8 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
   dragState = null;
 
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win.isDestroyed()) return;
+  const ctx = getCtx(win);
+  if (!ctx) return;
 
   const devices = Array.isArray(state.devices) ? state.devices : [];
   const resolution = RESOLUTIONS[state.resolution] ? state.resolution : '1080p';
@@ -899,17 +1094,57 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
   const hasCustomNoSignal = Boolean(state.hasCustomNoSignal);
   const isExpanded = isWindowExpanded(win);
 
+  const usedByOthersMap = new Map(
+    getDevicesUsedByOtherWindows(win.id).map((u) => [u.deviceId, u.slotIndex])
+  );
+  const openWindowCount = getAllOpenWindows().length;
+
   const deviceMenuItems =
     devices.length > 0
       ? [
-          ...devices.map((device, index) => ({
-            label: device.label || `ビデオデバイス ${index + 1}`,
-            type: 'radio',
-            checked: device.deviceId === selectedDeviceId,
-            click: () => {
-              win.webContents.send('set-device', device.deviceId);
-            },
-          })),
+          ...devices.map((device, index) => {
+            const baseLabel = device.label || `ビデオデバイス ${index + 1}`;
+            const otherSlot = usedByOthersMap.get(device.deviceId);
+            const suffix =
+              typeof otherSlot === 'number' ? ` （ウィンドウ ${otherSlot + 1} で使用中）` : '';
+            return {
+              label: `${baseLabel}${suffix}`,
+              type: 'radio',
+              checked: device.deviceId === selectedDeviceId,
+              click: () => {
+                ctx.activeDeviceId = device.deviceId;
+                updateSlotSettings(ctx.slotIndex, { selectedDeviceId: device.deviceId });
+                win.webContents.send('set-device', device.deviceId);
+              },
+            };
+          }),
+          ...(devices.length > 1
+            ? [
+                { type: 'separator' },
+                {
+                  label: '別のデバイスを新しいウィンドウで開く',
+                  submenu: devices.map((device, index) => {
+                    const baseLabel = device.label || `ビデオデバイス ${index + 1}`;
+                    const inUseHere = device.deviceId === selectedDeviceId;
+                    const otherSlot = usedByOthersMap.get(device.deviceId);
+                    const tag = inUseHere
+                      ? ' （現在のウィンドウ）'
+                      : typeof otherSlot === 'number'
+                      ? ` （ウィンドウ ${otherSlot + 1} で使用中）`
+                      : '';
+                    return {
+                      label: `${baseLabel}${tag}`,
+                      click: () => {
+                        createWindow({
+                          referenceWindow: win,
+                          preferredDeviceId: device.deviceId,
+                        });
+                      },
+                    };
+                  }),
+                },
+              ]
+            : []),
           { type: 'separator' },
           {
             label: 'デバイス一覧を再読み込み',
@@ -939,12 +1174,46 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
     click: () => {
       applyResolutionWindowSize(win, key);
       captureCurrentNormalBounds(win);
-      updatePersistedSettings({ resolution: key });
+      updateSlotSettings(ctx.slotIndex, { resolution: key });
       win.webContents.send('set-resolution', key);
     },
   }));
 
+  const closeMenuItems =
+    openWindowCount > 1
+      ? [
+          {
+            label: 'このウィンドウを閉じる',
+            accelerator: 'CmdOrCtrl+W',
+            click: () => {
+              win.close();
+            },
+          },
+          {
+            label: 'すべてのウィンドウを終了',
+            click: () => {
+              app.quit();
+            },
+          },
+        ]
+      : [
+          {
+            label: 'アプリ終了',
+            click: () => {
+              app.quit();
+            },
+          },
+        ];
+
   const menu = Menu.buildFromTemplate([
+    {
+      label: '新しいウィンドウを開く',
+      accelerator: 'CmdOrCtrl+N',
+      click: () => {
+        createWindow({ referenceWindow: win });
+      },
+    },
+    { type: 'separator' },
     {
       label: '解像度',
       submenu: resolutionMenuItems,
@@ -961,7 +1230,7 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
           type: 'radio',
           checked: objectFit === 'contain',
           click: () => {
-            updatePersistedSettings({ objectFit: 'contain' });
+            updateSlotSettings(ctx.slotIndex, { objectFit: 'contain' });
             win.webContents.send('set-object-fit', 'contain');
           },
         },
@@ -970,7 +1239,7 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
           type: 'radio',
           checked: objectFit === 'fill',
           click: () => {
-            updatePersistedSettings({ objectFit: 'fill' });
+            updateSlotSettings(ctx.slotIndex, { objectFit: 'fill' });
             win.webContents.send('set-object-fit', 'fill');
           },
         },
@@ -1007,44 +1276,44 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
     {
       label: '常に最前面に表示',
       type: 'checkbox',
-      checked: zOrderMode === 'top',
+      checked: ctx.zOrderMode === 'top',
       click: () => {
-        const wasBottom = zOrderMode === 'bottom';
-        zOrderMode = zOrderMode === 'top' ? 'normal' : 'top';
+        const wasBottom = ctx.zOrderMode === 'bottom';
+        ctx.zOrderMode = ctx.zOrderMode === 'top' ? 'normal' : 'top';
         if (wasBottom) {
           setPlatformBottomMode(win, false);
         }
         syncWindowZOrder(win);
-        updatePersistedSettings({ zOrderMode });
-        win.webContents.send('z-order-changed', zOrderMode);
+        updateSlotSettings(ctx.slotIndex, { zOrderMode: ctx.zOrderMode });
+        win.webContents.send('z-order-changed', ctx.zOrderMode);
       },
     },
     {
       label: '最背面に配置',
       type: 'checkbox',
-      checked: zOrderMode === 'bottom',
+      checked: ctx.zOrderMode === 'bottom',
       click: () => {
-        if (zOrderMode === 'bottom') {
-          zOrderMode = 'normal';
+        if (ctx.zOrderMode === 'bottom') {
+          ctx.zOrderMode = 'normal';
           setPlatformBottomMode(win, false);
         } else {
-          zOrderMode = 'bottom';
+          ctx.zOrderMode = 'bottom';
         }
         syncWindowZOrder(win);
-        updatePersistedSettings({ zOrderMode });
-        win.webContents.send('z-order-changed', zOrderMode);
+        updateSlotSettings(ctx.slotIndex, { zOrderMode: ctx.zOrderMode });
+        win.webContents.send('z-order-changed', ctx.zOrderMode);
       },
     },
     {
       label: '画面を固定（左クリック・ドラッグ無効）',
       type: 'checkbox',
-      checked: isWindowLocked,
+      checked: ctx.isWindowLocked,
       click: () => {
-        isWindowLocked = !isWindowLocked;
+        ctx.isWindowLocked = !ctx.isWindowLocked;
         applySizeLockIfNeeded(win);
-        updatePersistedSettings({ isWindowLocked });
+        updateSlotSettings(ctx.slotIndex, { isWindowLocked: ctx.isWindowLocked });
         sendWindowState(win);
-        win.webContents.send('lock-changed', isWindowLocked);
+        win.webContents.send('lock-changed', ctx.isWindowLocked);
       },
     },
     { type: 'separator' },
@@ -1064,22 +1333,17 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
       },
     },
     { type: 'separator' },
-    {
-      label: 'アプリ終了',
-      click: () => {
-        app.quit();
-      },
-    },
+    ...closeMenuItems,
   ]);
 
-  isContextMenuOpen = true;
+  ctx.isContextMenuOpen = true;
   menu.popup({
     window: win,
     callback: () => {
-      isContextMenuOpen = false;
-      if (zOrderMode === 'bottom' && !win.isDestroyed()) {
+      ctx.isContextMenuOpen = false;
+      if (ctx.zOrderMode === 'bottom' && !win.isDestroyed()) {
         setTimeout(() => {
-          if (zOrderMode === 'bottom' && !win.isDestroyed()) {
+          if (ctx.zOrderMode === 'bottom' && !win.isDestroyed()) {
             setPlatformBottomMode(win, true);
           }
         }, 30);
@@ -1089,6 +1353,7 @@ ipcMain.on('show-context-menu', (event, state = {}) => {
 });
 
 app.on('will-quit', () => {
+  flushSaveSettingsSync();
   if (win32ZOrderHelper && !win32ZOrderHelper.killed) {
     try {
       win32ZOrderHelper.kill();
@@ -1102,19 +1367,32 @@ const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 } else {
+  // アプリのアイコンやexeをもう一度起動した時は、新しいウィンドウを追加で開く
   app.on('second-instance', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore();
-      }
-      if (zOrderMode !== 'bottom') {
-        mainWindow.focus();
-      }
-    }
+    const existing = getAllOpenWindows();
+    const refWin = existing.length > 0 ? existing[existing.length - 1].win : null;
+    const newWin = createWindow({ referenceWindow: refWin });
+    newWin.focus();
   });
 
   app.whenReady().then(async () => {
     await setupMediaPermissions();
+
+    if (process.platform === 'darwin' && app.dock) {
+      app.dock.setMenu(
+        Menu.buildFromTemplate([
+          {
+            label: '新しいウィンドウを開く',
+            click: () => {
+              const existing = getAllOpenWindows();
+              const refWin = existing.length > 0 ? existing[existing.length - 1].win : null;
+              createWindow({ referenceWindow: refWin });
+            },
+          },
+        ])
+      );
+    }
+
     createWindow();
 
     app.on('activate', () => {

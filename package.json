@@ -1,6 +1,6 @@
 {
   "name": "hdmi-capture-viewer",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "UGREEN等のUSB接続HDMIキャプチャーボード（UVCデバイス）向けの軽量フレームレスデスクトップビューア",
   "author": "HiMurakami <himurakami@users.noreply.github.com>",
   "main": "main.js",
